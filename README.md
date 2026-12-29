@@ -8,7 +8,7 @@ A responsive, multi-tenant restaurant management web application built with **Re
 - **Backend / Database**: Firebase project **`launchsite-e4971`**
   - Firebase Authentication (Email/Password, Google Sign-In, Password Reset, Email Verification)
   - Cloud Firestore (`(default)` database) with strict multi-tenant security rules (`firestore.rules`)
-- **Hosting**: **Cloudflare Pages** or **Cloudflare Workers Static Assets** (`wrangler.jsonc`, `public/_redirects`, `public/_headers`)
+- **Hosting**: **Cloudflare Workers Static Assets** or **Cloudflare Pages** (`wrangler.jsonc` with `"not_found_handling": "single-page-application"`, plus `public/_headers`)
 - **CI / CD**: GitHub Actions (`.github/workflows/ci-deploy.yml`) running typecheck, production build, and optional secret-gated Cloudflare deployment
 - **Server-side code**: None. This application is a pure client-side SPA talking directly to Firebase client SDKs—no Firebase Admin private keys or Express server are required.
 
@@ -137,7 +137,7 @@ git push -u origin main
 4. Add **Environment Variables** (Production & Preview) for all `VITE_FIREBASE_*` keys listed above.
 5. Click **Save and Deploy**.
 
-`public/_redirects` handles SPA fallback routing (`/* /index.html 200`), and `public/_headers` applies security headers and immutable caching for `/assets/*`.
+`wrangler.jsonc` handles SPA fallback routing natively via `"not_found_handling": "single-page-application"`, and `public/_headers` applies security headers and immutable caching for `/assets/*`.
 
 ### Option B — Cloudflare Workers Static Assets (`wrangler.jsonc`)
 
