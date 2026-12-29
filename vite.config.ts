@@ -11,7 +11,7 @@ export default defineConfig(({ mode }) => {
   // firebase-applet-config.json is present on disk. On GitHub / Cloudflare,
   // provide VITE_FIREBASE_* environment variables directly.
   let localFirebase: Record<string, string | undefined> = {};
-  const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+  const cfgPath = path.resolve(import.meta.dirname, 'firebase-applet-config.json');
   if (fs.existsSync(cfgPath)) {
     try {
       localFirebase = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
@@ -51,8 +51,8 @@ export default defineConfig(({ mode }) => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
@@ -68,7 +68,7 @@ export default defineConfig(({ mode }) => {
     resolve: {
       dedupe: ['react', 'react-dom'],
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     build: {
