@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   Bell,
@@ -33,22 +33,48 @@ import { DashboardView } from './components/dashboard/DashboardView';
 import { PosView } from './components/pos/PosView';
 import { OrdersView } from './components/orders/OrdersView';
 import { KitchenView } from './components/kitchen/KitchenView';
-import { MenuManagementView } from './components/menu/MenuManagementView';
-import { QrManagerView } from './components/qr/QrManagerView';
 import { PublicMenuPage } from './components/qr/PublicMenuPage';
-import { InventoryView } from './components/inventory/InventoryView';
-import { ExpensesView } from './components/expenses/ExpensesView';
-import { ReportsView } from './components/reports/ReportsView';
-import { ReservationsView } from './components/reservations/ReservationsView';
-import { CustomersView } from './components/customers/CustomersView';
-import { LoyaltyView } from './components/loyalty/LoyaltyView';
-import { StaffView } from './components/staff/StaffView';
-import { SettingsView } from './components/settings/SettingsView';
-import { SuperAdminView } from './components/admin/SuperAdminView';
+import { BrandSplash } from './components/ui/BrandSplash';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
+import { SectionFallback } from './components/ui/Skeleton';
 import { DEMO_RESTAURANT_SLUG } from './lib/demoSeed';
 import { getRoleLabel } from './lib/utils';
 import type { AppSection, UserRole } from './types/restaurant';
+
+// Lazy-load secondary views to trim initial bundle size
+const MenuManagementView = React.lazy(() =>
+  import('./components/menu/MenuManagementView').then((m) => ({ default: m.MenuManagementView }))
+);
+const QrManagerView = React.lazy(() =>
+  import('./components/qr/QrManagerView').then((m) => ({ default: m.QrManagerView }))
+);
+const InventoryView = React.lazy(() =>
+  import('./components/inventory/InventoryView').then((m) => ({ default: m.InventoryView }))
+);
+const ExpensesView = React.lazy(() =>
+  import('./components/expenses/ExpensesView').then((m) => ({ default: m.ExpensesView }))
+);
+const ReportsView = React.lazy(() =>
+  import('./components/reports/ReportsView').then((m) => ({ default: m.ReportsView }))
+);
+const ReservationsView = React.lazy(() =>
+  import('./components/reservations/ReservationsView').then((m) => ({ default: m.ReservationsView }))
+);
+const CustomersView = React.lazy(() =>
+  import('./components/customers/CustomersView').then((m) => ({ default: m.CustomersView }))
+);
+const LoyaltyView = React.lazy(() =>
+  import('./components/loyalty/LoyaltyView').then((m) => ({ default: m.LoyaltyView }))
+);
+const StaffView = React.lazy(() =>
+  import('./components/staff/StaffView').then((m) => ({ default: m.StaffView }))
+);
+const SettingsView = React.lazy(() =>
+  import('./components/settings/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const SuperAdminView = React.lazy(() =>
+  import('./components/admin/SuperAdminView').then((m) => ({ default: m.SuperAdminView }))
+);
 
 interface NavItem {
   id: AppSection;
@@ -117,7 +143,7 @@ const ToastShelf: React.FC = () => {
       {toasts.map((t) => (
         <div
           key={t.id}
-          className={`flex max-w-sm items-center justify-between gap-3 rounded-2xl px-4 py-3 text-xs font-semibold shadow-dock ${
+          className={`animate-toast-in flex max-w-sm items-center justify-between gap-3 rounded-2xl px-4 py-3 text-xs font-semibold shadow-dock ${
             t.tone === 'success'
               ? 'bg-[#1F7A3E] text-white'
               : t.tone === 'error'
@@ -168,28 +194,76 @@ const MainShell: React.FC = () => {
   const [checkingVerify, setCheckingVerify] = useState(false);
   const [verifyBannerDismissed, setVerifyBannerDismissed] = useState(false);
 
-  // Public QR Menu route state driven by URL query params (?menu=slug&table=qrSlug)
-  const [publicMenuState, setPublicMenuState] = useState<{ slug: string; table?: string } | null>(() => {
+  // Session-once branded splash screen (never replays on dashboard refresh or internal nav)
+  const [showSplash, setShowSplash] = useState<boolean>(() => {
+    try {
+      return window.sessionStorage.getItem('aiviqo_booted') !== '1';
+    } catch {
+      return false;
+    }
+  });
+  const [splashFading, setSplashFading] = useState(false);
+
+  // Public QR Menu route state driven by URL query params (?menu=slug&table=qrSlug&track=token)
+  const [publicMenuState, setPublicMenuState] = useState<{
+    slug: string;
+    table?: string;
+    track?: string;
+  } | null>(() => {
     const sp = new URLSearchParams(window.location.search);
     const slug = sp.get('menu');
-    if (slug) return { slug, table: sp.get('table') || undefined };
+    if (slug) {
+      return {
+        slug,
+        table: sp.get('table') || undefined,
+        track: sp.get('track') || undefined,
+      };
+    }
     return null;
   });
+
+  useEffect(() => {
+    if (!showSplash || !authReady) return;
+    const fadeTimer = window.setTimeout(() => setSplashFading(true), 450);
+    const hideTimer = window.setTimeout(() => {
+      try {
+        window.sessionStorage.setItem('aiviqo_booted', '1');
+      } catch {
+        // ignore storage errors
+      }
+      setShowSplash(false);
+    }, 760);
+    return () => {
+      window.clearTimeout(fadeTimer);
+      window.clearTimeout(hideTimer);
+    };
+  }, [showSplash, authReady]);
 
   useEffect(() => {
     const onPop = () => {
       const sp = new URLSearchParams(window.location.search);
       const slug = sp.get('menu');
-      setPublicMenuState(slug ? { slug, table: sp.get('table') || undefined } : null);
+      setPublicMenuState(
+        slug
+          ? {
+              slug,
+              table: sp.get('table') || undefined,
+              track: sp.get('track') || undefined,
+            }
+          : null
+      );
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  const openPublicMenu = (slug: string, tableSlug?: string) => {
-    const url = `/?menu=${encodeURIComponent(slug)}${tableSlug ? `&table=${encodeURIComponent(tableSlug)}` : ''}`;
-    window.history.pushState({}, '', url);
-    setPublicMenuState({ slug, table: tableSlug });
+  const openPublicMenu = (slug: string, tableSlug?: string, trackToken?: string) => {
+    const sp = new URLSearchParams();
+    sp.set('menu', slug);
+    if (tableSlug) sp.set('table', tableSlug);
+    if (trackToken) sp.set('track', trackToken);
+    window.history.pushState({}, '', `/?${sp.toString()}`);
+    setPublicMenuState({ slug, table: tableSlug, track: trackToken });
   };
 
   const exitPublicMenu = () => {
@@ -268,20 +342,14 @@ const MainShell: React.FC = () => {
       <PublicMenuPage
         slug={publicMenuState.slug}
         tableSlug={publicMenuState.table}
+        initialTrackToken={publicMenuState.track}
         onExit={exitPublicMenu}
       />
     );
   }
 
   if (!authReady) {
-    return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-[#DCD8FC] p-6 text-center">
-        <div className="flex h-20 w-20 items-center justify-center rounded-[28px] bg-white shadow-soft">
-          <div className="h-9 w-9 animate-spin rounded-full border-4 border-[#DCD8FC] border-t-[#7E75E6]" />
-        </div>
-        <p className="mt-4 font-display text-sm font-bold text-[#1B1B2F]">Loading AiViQo RestaurantOS...</p>
-      </div>
-    );
+    return <BrandSplash label="Preparing your workspace" />;
   }
 
   if (!firebaseUser) {
@@ -761,22 +829,27 @@ const MainShell: React.FC = () => {
               : 'bg-gradient-to-b from-[#DCD8FC] via-[#DCD8FC] via-[84px] to-[#F5F4FC] to-[160px]'
           }`}
         >
-          <div className="mx-auto max-w-[1320px] px-4 pb-28 pt-2 sm:px-6 lg:pb-10">
-            {section === 'dashboard' && <DashboardView onNavigate={navigate} selectedDateIso={selectedDateIso} />}
-            {section === 'pos' && <PosView />}
-            {section === 'orders' && <OrdersView />}
-            {section === 'kitchen' && <KitchenView />}
-            {section === 'menu' && <MenuManagementView />}
-            {section === 'qr_menu' && <QrManagerView onOpenPublicMenu={openPublicMenu} />}
-            {section === 'inventory' && <InventoryView />}
-            {section === 'expenses' && <ExpensesView />}
-            {section === 'reports' && <ReportsView />}
-            {section === 'reservations' && <ReservationsView />}
-            {section === 'customers' && <CustomersView />}
-            {section === 'loyalty' && <LoyaltyView />}
-            {section === 'staff' && <StaffView />}
-            {section === 'settings' && <SettingsView />}
-            {section === 'super_admin' && <SuperAdminView />}
+          <div
+            key={section}
+            className="animate-page-in mx-auto max-w-[1320px] px-4 pb-28 pt-2 sm:px-6 lg:pb-10"
+          >
+            <Suspense fallback={<SectionFallback />}>
+              {section === 'dashboard' && <DashboardView onNavigate={navigate} selectedDateIso={selectedDateIso} />}
+              {section === 'pos' && <PosView />}
+              {section === 'orders' && <OrdersView />}
+              {section === 'kitchen' && <KitchenView />}
+              {section === 'menu' && <MenuManagementView />}
+              {section === 'qr_menu' && <QrManagerView onOpenPublicMenu={openPublicMenu} />}
+              {section === 'inventory' && <InventoryView />}
+              {section === 'expenses' && <ExpensesView />}
+              {section === 'reports' && <ReportsView />}
+              {section === 'reservations' && <ReservationsView />}
+              {section === 'customers' && <CustomersView />}
+              {section === 'loyalty' && <LoyaltyView />}
+              {section === 'staff' && <StaffView />}
+              {section === 'settings' && <SettingsView />}
+              {section === 'super_admin' && <SuperAdminView />}
+            </Suspense>
           </div>
         </main>
       </div>
@@ -848,6 +921,7 @@ const MainShell: React.FC = () => {
       </div>
 
       <ToastShelf />
+      {showSplash && <BrandSplash fading={splashFading} label="Welcome to AiViQo" />}
     </div>
   );
 };

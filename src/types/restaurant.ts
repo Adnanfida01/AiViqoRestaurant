@@ -209,10 +209,51 @@ export interface Order {
   loyaltyPointsRedeemed?: number;
   orderedAt: string;
   history?: OrderHistoryEvent[];
+  trackingToken?: string;
   createdByUid?: string;
   isDemo?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface OrderTrackingDoc {
+  token: string;
+  restaurantId: string;
+  restaurantName: string;
+  restaurantSlug: string;
+  restaurantPhone?: string;
+  currency: string;
+  orderId: string;
+  orderNumber: string;
+  orderType: OrderType;
+  tableCode?: string;
+  items: OrderItemSnapshot[];
+  subtotal: number;
+  discountAmount?: number;
+  taxRate?: number;
+  taxAmount: number;
+  total: number;
+  paymentMethod?: PaymentMethod;
+  paymentStatus: PaymentStatus;
+  status: OrderStatus;
+  notes?: string;
+  orderedAt: string;
+  history?: OrderHistoryEvent[];
+  updatedAt?: unknown;
+}
+
+export interface GuestOrderSummary {
+  token: string;
+  orderNumber: string;
+  restaurantSlug: string;
+  restaurantName: string;
+  orderType: OrderType;
+  tableCode?: string;
+  itemCount: number;
+  total: number;
+  currency: string;
+  orderedAt: string;
+  lastKnownStatus: OrderStatus;
 }
 
 export interface Ingredient {

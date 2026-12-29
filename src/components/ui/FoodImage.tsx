@@ -6,6 +6,7 @@ interface FoodImageProps {
   alt: string;
   className?: string;
   fallbackLabel?: string;
+  eager?: boolean;
 }
 
 export const FoodImage: React.FC<FoodImageProps> = ({
@@ -13,8 +14,10 @@ export const FoodImage: React.FC<FoodImageProps> = ({
   alt,
   className = '',
   fallbackLabel,
+  eager = false,
 }) => {
   const [failed, setFailed] = useState(false);
+  const [loaded, setLoaded] = useState(false);
 
   if (!src || failed) {
     return (
@@ -34,12 +37,22 @@ export const FoodImage: React.FC<FoodImageProps> = ({
   }
 
   return (
-    <img
-      src={src}
-      alt={alt}
-      referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
-      className={`object-cover ${className}`}
-    />
+    <div className={`relative overflow-hidden bg-[#EFEDF9] ${className}`}>
+      {!loaded && (
+        <div className="skeleton-shimmer absolute inset-0" aria-hidden="true" />
+      )}
+      <img
+        src={src}
+        alt={alt}
+        loading={eager ? 'eager' : 'lazy'}
+        decoding="async"
+        referrerPolicy="no-referrer"
+        onLoad={() => setLoaded(true)}
+        onError={() => setFailed(true)}
+        className={`h-full w-full object-cover transition-opacity duration-300 ease-out ${
+          loaded ? 'opacity-100' : 'opacity-0'
+        }`}
+      />
+    </div>
   );
 };

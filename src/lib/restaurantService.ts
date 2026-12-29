@@ -5,12 +5,14 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
@@ -28,6 +30,7 @@ import type {
   OrderHistoryEvent,
   OrderItemSnapshot,
   OrderStatus,
+  OrderTrackingDoc,
   OrderType,
   PaymentMethod,
   PaymentStatus,
@@ -39,6 +42,48 @@ import type {
   SubscriptionPlan,
   TenantRole,
 } from '../types/restaurant';
+
+export function generateTrackingToken(): string {
+  const bytes = new Uint8Array(24);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function getOrderTracking(token: string): Promise<OrderTrackingDoc | null> {
+  if (!/^[a-f0-9]{32,96}$/.test(token)) return null;
+  try {
+    const snap = await getDoc(doc(db, 'order_tracking', token));
+    return snap.exists() ? (snap.data() as OrderTrackingDoc) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeOrderTracking(
+  token: string,
+  onData: (docData: OrderTrackingDoc | null) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  if (!/^[a-f0-9]{32,96}$/.test(token)) {
+    onData(null);
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, 'order_tracking', token),
+    (snap) => {
+      onData(snap.exists() ? (snap.data() as OrderTrackingDoc) : null);
+    },
+    (err) => {
+      if (onError) onError(err);
+    }
+  );
+}
 
 export async function logAudit(
   restaurantId: string,
@@ -239,6 +284,8 @@ export async function createRestaurantOrder(params: {
     updatedAt: serverTimestamp(),
   };
 
+  const trackingToken = params.source === 'qr_menu' ? generateTrackingToken() : undefined;
+  if (trackingToken) orderDoc.trackingToken = trackingToken;
   if (params.tableId) orderDoc.tableId = params.tableId;
   if (params.tableCode) orderDoc.tableCode = params.tableCode;
   if (params.customerId) orderDoc.customerId = params.customerId;
@@ -251,7 +298,41 @@ export async function createRestaurantOrder(params: {
   if (params.actorUid) orderDoc.createdByUid = params.actorUid;
 
   try {
-    await setDoc(doc(db, 'restaurants', rid, 'orders', orderId), orderDoc);
+    if (trackingToken) {
+      // Atomic batch creates both the internal order and the zero-PII public tracking doc
+      const trackingDoc: Record<string, unknown> = {
+        token: trackingToken,
+        restaurantId: rid,
+        restaurantName: params.restaurant.name.slice(0, 120),
+        restaurantSlug: params.restaurant.slug.slice(0, 120),
+        currency: params.restaurant.currency,
+        orderId,
+        orderNumber,
+        orderType: params.orderType,
+        items: verifiedItems,
+        subtotal: math.subtotal,
+        discountAmount: math.discountAmount,
+        taxRate,
+        taxAmount: math.taxAmount,
+        total: math.total,
+        paymentStatus: 'unpaid',
+        status: 'pending',
+        orderedAt,
+        history,
+        updatedAt: serverTimestamp(),
+      };
+      if (params.restaurant.phone) trackingDoc.restaurantPhone = params.restaurant.phone.slice(0, 40);
+      if (params.tableCode) trackingDoc.tableCode = params.tableCode.slice(0, 30);
+      if (params.paymentMethod) trackingDoc.paymentMethod = params.paymentMethod;
+      if (params.notes) trackingDoc.notes = params.notes.slice(0, 390);
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'restaurants', rid, 'orders', orderId), orderDoc);
+      batch.set(doc(db, 'order_tracking', trackingToken), trackingDoc);
+      await batch.commit();
+    } else {
+      await setDoc(doc(db, 'restaurants', rid, 'orders', orderId), orderDoc);
+    }
 
     // If POS paid order, atomically deduct inventory and update customer loyalty
     if (params.source === 'pos' && isPaid && params.actorUid) {
@@ -471,7 +552,28 @@ export async function updateOrderStatus(params: {
   if (params.paymentMethod) updateData.paymentMethod = params.paymentMethod;
 
   try {
-    await updateDoc(doc(db, 'restaurants', restaurantId, 'orders', order.id), updateData);
+    const orderRef = doc(db, 'restaurants', restaurantId, 'orders', order.id);
+    if (order.trackingToken && /^[a-f0-9]{32,96}$/.test(order.trackingToken)) {
+      const trackingRef = doc(db, 'order_tracking', order.trackingToken);
+      const batch = writeBatch(db);
+      batch.update(orderRef, updateData);
+      const trackingUpdate: Record<string, unknown> = {
+        status: nextStatus,
+        history: newHistory,
+        updatedAt: serverTimestamp(),
+      };
+      if (params.paymentStatus) trackingUpdate.paymentStatus = params.paymentStatus;
+      if (params.paymentMethod) trackingUpdate.paymentMethod = params.paymentMethod;
+      batch.update(trackingRef, trackingUpdate);
+      try {
+        await batch.commit();
+      } catch {
+        // Fallback if legacy tracking doc does not exist
+        await updateDoc(orderRef, updateData);
+      }
+    } else {
+      await updateDoc(orderRef, updateData);
+    }
 
     const becamePaid = params.paymentStatus === 'paid' && order.paymentStatus !== 'paid';
     if ((becamePaid || nextStatus === 'completed') && !order.inventoryDeducted && nextStatus !== 'cancelled') {

@@ -408,6 +408,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [toast]);
 
   const logout = useCallback(async () => {
+    try {
+      window.sessionStorage.removeItem('aiviqo_booted');
+    } catch {
+      // ignore storage errors
+    }
     await signOut(auth);
     toast('Signed out.', 'info');
   }, [toast]);
@@ -442,21 +447,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!firebaseUser) return;
     setSeeding(true);
     try {
-      await seedOliveKitchenDemo(
+      const targetId =
+        activeRestaurantId && (activeRestaurantId === DEMO_RESTAURANT_ID || isSuperAdmin)
+          ? DEMO_RESTAURANT_ID
+          : activeRestaurantId || DEMO_RESTAURANT_ID;
+      const summary = await seedOliveKitchenDemo(
         firebaseUser.uid,
         firebaseUser.email || SUPER_ADMIN_EMAIL,
-        firebaseUser.displayName || 'Ayesha Malik'
+        profile?.displayName || firebaseUser.displayName || 'Showcase Owner',
+        targetId
       );
       await refreshRestaurants();
-      setActiveRestaurantId(DEMO_RESTAURANT_ID);
-      toast('Demo data for The Olive Kitchen has been reset.', 'success');
+      setActiveRestaurantId(summary.restaurantId);
+      toast(
+        `${summary.restaurantName} ready: ${summary.products} items, ${summary.ingredients} ingredients, ${summary.orders} orders, ${summary.customers} customers.`,
+        'success'
+      );
     } catch (err) {
       console.error(err);
-      toast('Failed to reset demo data.', 'error');
+      toast('Failed to populate showcase demo data. Check Firestore permissions and retry.', 'error');
     } finally {
       setSeeding(false);
     }
-  }, [firebaseUser, refreshRestaurants, toast]);
+  }, [firebaseUser, activeRestaurantId, isSuperAdmin, profile, refreshRestaurants, toast]);
 
   const activeRestaurant = restaurants.find((r) => r.id === activeRestaurantId) || null;
   const activeRole: UserRole = isSuperAdmin

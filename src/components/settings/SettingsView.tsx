@@ -1,12 +1,23 @@
 import React, { useEffect, useState } from 'react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
-import { MessageCircle } from 'lucide-react';
+import { Database, Loader2, MessageCircle, Sparkles } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { db } from '../../lib/firebase';
 import { syncPublicMenu } from '../../lib/restaurantService';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
 
 export const SettingsView: React.FC = () => {
-  const { activeRestaurant, refreshRestaurants, language, setLanguage, toast } = useApp();
+  const {
+    activeRestaurant,
+    refreshRestaurants,
+    language,
+    setLanguage,
+    isSuperAdmin,
+    activeRole,
+    seeding,
+    resetDemoData,
+    toast,
+  } = useApp();
 
   const [name, setName] = useState('');
   const [address, setAddress] = useState('');
@@ -17,6 +28,7 @@ export const SettingsView: React.FC = () => {
   const [onlineOrdering, setOnlineOrdering] = useState(true);
   const [reservationsEnabled, setReservationsEnabled] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [confirmSeedOpen, setConfirmSeedOpen] = useState(false);
 
   useEffect(() => {
     if (!activeRestaurant) return;
@@ -129,6 +141,38 @@ export const SettingsView: React.FC = () => {
         </button>
       </form>
 
+      {(isSuperAdmin || activeRole === 'owner') && (
+        <div className="rounded-3xl border border-[#DCD8FC] bg-[#F5F4FC] p-5 space-y-3">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#EAE7FD] text-[#655BD6]">
+              <Database className="h-5 w-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="font-display text-sm font-bold text-[#1B1B2F]">
+                Client Showcase Dataset (Olive &amp; Ember Kitchen)
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-[#5F627A]">
+                Populate this workspace (<span className="font-mono font-semibold text-[#1B1B2F]">{activeRestaurant.id}</span>) with
+                8 categories, 32 menu items, 23 ingredients (with low-stock alerts &amp; recipes), 30 orders,
+                18 customers with matched loyalty balances, 10 tables, 10 non-overlapping reservations,
+                18 expenses, and 2 live QR tracking links. Existing non-demo records are preserved.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              disabled={seeding}
+              onClick={() => setConfirmSeedOpen(true)}
+              className="btn-press inline-flex min-h-[42px] items-center gap-2 rounded-2xl bg-[#7E75E6] px-4 text-xs font-bold text-white shadow-soft hover:bg-[#655BD6] disabled:opacity-60"
+            >
+              {seeding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+              {seeding ? 'Populating Showcase Data...' : 'Populate / Refresh Showcase Data'}
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="rounded-3xl bg-[#E9F7EC] p-5 flex items-start gap-3">
         <MessageCircle className="h-5 w-5 text-[#1F7A3E] shrink-0 mt-0.5" />
         <div className="text-xs text-[#1B4332] leading-relaxed">
@@ -138,6 +182,21 @@ export const SettingsView: React.FC = () => {
           </p>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmSeedOpen}
+        onClose={() => setConfirmSeedOpen(false)}
+        onConfirm={async () => {
+          setConfirmSeedOpen(false);
+          await resetDemoData();
+        }}
+        title="Populate Olive & Ember Kitchen Showcase Data?"
+        description="This uses deterministic demo IDs to add or refresh 32 dishes, 23 ingredients, 30 orders, 18 customers, 10 reservations, and 18 expenses in Firestore without deleting your real non-demo records."
+        confirmLabel="Populate Showcase Data"
+        cancelLabel="Cancel"
+        tone="primary"
+        busy={seeding}
+      />
     </div>
   );
 };

@@ -185,7 +185,7 @@ service cloud.firestore {
           'items', 'subtotal', 'discountAmount', 'discountReason', 'taxRate', 'taxAmount', 'total',
           'paymentMethod', 'paymentStatus', 'status', 'notes',
           'inventoryDeducted', 'loyaltyPointsAwarded', 'loyaltyPointsRedeemed',
-          'orderedAt', 'history', 'createdByUid', 'isDemo', 'createdAt', 'updatedAt'
+          'orderedAt', 'history', 'trackingToken', 'createdByUid', 'isDemo', 'createdAt', 'updatedAt'
         ])
         && isValidId(d.id) && isValidId(d.restaurantId)
         && strOk(d.orderNumber, 40)
@@ -213,6 +213,7 @@ service cloud.firestore {
         && (!('loyaltyPointsRedeemed' in d) || numNonNeg(d.loyaltyPointsRedeemed))
         && strOk(d.orderedAt, 60)
         && (!('history' in d) || (d.history is list && d.history.size() <= 30))
+        && optStrOk(d, 'trackingToken', 96)
         && optStrOk(d, 'createdByUid', 128)
         && (!('isDemo' in d) || d.isDemo is bool);
     }
@@ -313,6 +314,46 @@ service cloud.firestore {
         && d.tables is list && d.tables.size() <= 80;
     }
 
+    function isValidTrackingToken(token) {
+      return token is string && token.size() >= 32 && token.size() <= 96 && token.matches('^[a-f0-9]+$');
+    }
+
+    function isValidOrderTracking(d) {
+      return d.keys().hasAll([
+          'token', 'restaurantId', 'restaurantName', 'restaurantSlug', 'currency',
+          'orderId', 'orderNumber', 'orderType', 'items', 'subtotal', 'taxAmount',
+          'total', 'paymentStatus', 'status', 'orderedAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'token', 'restaurantId', 'restaurantName', 'restaurantSlug', 'restaurantPhone',
+          'currency', 'orderId', 'orderNumber', 'orderType', 'tableCode',
+          'items', 'subtotal', 'discountAmount', 'taxRate', 'taxAmount', 'total',
+          'paymentMethod', 'paymentStatus', 'status', 'notes', 'orderedAt', 'history', 'updatedAt'
+        ])
+        && isValidTrackingToken(d.token)
+        && isValidId(d.restaurantId)
+        && strOk(d.restaurantName, 120)
+        && strOk(d.restaurantSlug, 120)
+        && optStrOk(d, 'restaurantPhone', 40)
+        && strOk(d.currency, 10)
+        && isValidId(d.orderId)
+        && strOk(d.orderNumber, 40)
+        && d.orderType in ['dine_in', 'takeaway', 'delivery']
+        && optStrOk(d, 'tableCode', 30)
+        && d.items is list && d.items.size() >= 1 && d.items.size() <= 40
+        && numNonNeg(d.subtotal)
+        && (!('discountAmount' in d) || numNonNeg(d.discountAmount))
+        && (!('taxRate' in d) || numNonNeg(d.taxRate))
+        && numNonNeg(d.taxAmount)
+        && numNonNeg(d.total)
+        && (!('paymentMethod' in d) || d.paymentMethod in ['cash', 'card', 'easypaisa', 'jazzcash', 'bank'])
+        && d.paymentStatus in ['unpaid', 'paid', 'refunded']
+        && d.status in ['pending', 'confirmed', 'preparing', 'ready', 'out_for_delivery', 'completed', 'cancelled']
+        && optStrOk(d, 'notes', 400)
+        && strOk(d.orderedAt, 60)
+        && (!('history' in d) || (d.history is list && d.history.size() <= 30));
+    }
+
     // Admins collection (read-only by self/super admin)
     match /admins/{uid} {
       allow get: if isVerified() && isValidId(uid) && (request.auth.uid == uid || isSuperAdmin());
@@ -353,6 +394,35 @@ service cloud.firestore {
         && isOwnerOrManager(incoming().restaurantId)
         && incoming().updatedAt == request.time;
       allow delete: if isSuperAdmin() || (isSignedIn() && isOwner(existing().restaurantId));
+    }
+
+    // Zero-PII public order tracking documents keyed by unguessable cryptographic token
+    match /order_tracking/{token} {
+      allow get: if isValidTrackingToken(token);
+      allow list: if false;
+      allow create: if isValidTrackingToken(token)
+        && isValidOrderTracking(incoming())
+        && incoming().token == token
+        && incoming().status == 'pending'
+        && incoming().paymentStatus == 'unpaid'
+        && incoming().updatedAt == request.time
+        && get(/databases/$(database)/documents/restaurants/$(incoming().restaurantId)).data.onlineOrderingEnabled == true
+        && getAfter(/databases/$(database)/documents/restaurants/$(incoming().restaurantId)/orders/$(incoming().orderId)).data.trackingToken == token
+        && getAfter(/databases/$(database)/documents/restaurants/$(incoming().restaurantId)/orders/$(incoming().orderId)).data.source == 'qr_menu'
+        && getAfter(/databases/$(database)/documents/restaurants/$(incoming().restaurantId)/orders/$(incoming().orderId)).data.orderNumber == incoming().orderNumber
+        && getAfter(/databases/$(database)/documents/restaurants/$(incoming().restaurantId)/orders/$(incoming().orderId)).data.total == incoming().total;
+      allow update: if isValidTrackingToken(token)
+        && isValidOrderTracking(incoming())
+        && isActiveMember(existing().restaurantId)
+        && incoming().token == existing().token
+        && incoming().restaurantId == existing().restaurantId
+        && incoming().orderId == existing().orderId
+        && incoming().orderNumber == existing().orderNumber
+        && incoming().orderedAt == existing().orderedAt
+        && incoming().total == existing().total
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'paymentMethod', 'history', 'updatedAt']);
+      allow delete: if isSuperAdmin();
     }
 
     // Multi-tenant restaurant roots

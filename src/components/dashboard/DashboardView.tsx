@@ -29,6 +29,7 @@ import {
 } from '../../lib/utils';
 import type { AppSection, MenuProduct } from '../../types/restaurant';
 import { FoodImage } from '../ui/FoodImage';
+import { DashboardSkeleton } from '../ui/Skeleton';
 import { DishDetailModal } from '../menu/DishDetailModal';
 
 type RangeKey = 'today' | 'yesterday' | '7d' | '30d' | 'custom';
@@ -170,27 +171,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate, select
   const arcDash = Math.max(10, (metrics.progressPct / 100) * arcSpan);
   const channelTotal = Math.max(1, metrics.dineIn + metrics.takeaway + metrics.delivery);
 
-  if (dataLoading) {
-    return (
-      <div className="space-y-6">
-        <div className="h-44 animate-pulse rounded-[28px] bg-[#7E75E6]/40" />
-        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-          {[1, 2, 3, 4].map((i) => (
-            <div key={i} className="h-40 animate-pulse rounded-[22px] bg-white" />
-          ))}
-        </div>
-      </div>
-    );
+  if (dataLoading && orders.length === 0) {
+    return <DashboardSkeleton />;
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5 sm:space-y-6">
       {/* === 1. LAVENDER HEADER ZONE + #7E75E6 CURVED-GAUGE HERO CARD (mirrors Left Reference Screen) === */}
-      <section className="rounded-[30px] bg-[#7E75E6] p-6 text-white shadow-dock sm:p-7">
-        <div className="grid grid-cols-1 items-center gap-6 lg:grid-cols-12">
+      <section className="rounded-[28px] bg-[#7E75E6] p-5 text-white shadow-dock sm:rounded-[30px] sm:p-7">
+        <div className="grid grid-cols-1 items-center gap-5 sm:gap-6 lg:grid-cols-12">
           {/* Left Curved White Arc */}
-          <div className="flex items-center gap-5 lg:col-span-6">
-            <div className="relative flex h-36 w-36 shrink-0 items-center justify-center">
+          <div className="flex flex-col items-center gap-4 text-center sm:flex-row sm:gap-5 sm:text-left lg:col-span-6">
+            <div className="relative flex h-28 w-28 shrink-0 items-center justify-center sm:h-36 sm:w-36">
               <svg viewBox="0 0 140 140" className="h-full w-full -rotate-[215deg]">
                 <circle
                   cx="70"
@@ -229,10 +221,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate, select
                 Paid Sales ({range === '7d' ? 'Last 7 days' : range === '30d' ? 'Last 30 days' : range})
                 {language === 'ur' && ' · فروخت'}
               </p>
-              <p className="mt-1 font-mono text-3xl font-extrabold tracking-tight tabular-nums sm:text-4xl">
+              <p className="mt-1 font-mono text-2xl font-extrabold tracking-tight tabular-nums sm:text-4xl">
                 {formatCurrency(metrics.totalSales, currency)}
               </p>
-              <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-white/85 tabular-nums">
+              <p className="mt-1.5 inline-flex items-center justify-center gap-1.5 text-xs text-white/85 tabular-nums sm:justify-start">
                 <Flame className="h-3.5 w-3.5 text-[#F9C66B]" />
                 {formatCurrency(metrics.remaining, currency)} left to target
               </p>
