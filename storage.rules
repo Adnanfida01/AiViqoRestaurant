@@ -1,0 +1,51 @@
+rules_version = '2';
+
+// Optional reference rules if you enable Firebase Storage in Firebase Console for
+// high-resolution QR codes and customer payment receipt screenshots.
+// NOTE: Until Firebase Storage is enabled and deployed, the app safely compresses
+// and stores QR images and receipts inside size-capped, rules-protected Firestore documents.
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidImageUpload() {
+      return request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+    }
+
+    function isRestaurantMember(restaurantId) {
+      return isSignedIn()
+        && firestore.exists(/databases/(default)/documents/restaurants/$(restaurantId)/members/$(request.auth.uid))
+        && firestore.get(/databases/(default)/documents/restaurants/$(restaurantId)/members/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isOwnerOrManager(restaurantId) {
+      return isRestaurantMember(restaurantId)
+        && firestore.get(/databases/(default)/documents/restaurants/$(restaurantId)/members/$(request.auth.uid)).data.role in ['owner', 'manager'];
+    }
+
+    function isPaymentReviewer(restaurantId) {
+      return isRestaurantMember(restaurantId)
+        && firestore.get(/databases/(default)/documents/restaurants/$(restaurantId)/members/$(request.auth.uid)).data.role in ['owner', 'manager', 'cashier'];
+    }
+
+    // Payment QR codes (readable by customers at checkout, writable only by owner/manager)
+    match /restaurants/{restaurantId}/payment-qr/{fileName} {
+      allow read: if true;
+      allow write: if isOwnerOrManager(restaurantId) && isValidImageUpload();
+    }
+
+    // Customer payment receipt screenshots (never public, never readable by drivers)
+    match /restaurants/{restaurantId}/orders/{orderId}/receipts/{fileName} {
+      allow read: if isPaymentReviewer(restaurantId);
+      allow create: if isValidImageUpload();
+      allow update, delete: if isOwnerOrManager(restaurantId);
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

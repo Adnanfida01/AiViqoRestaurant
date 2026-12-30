@@ -1,12 +1,14 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -19,12 +21,15 @@ import {
   calculateDeliveryFee,
   calculateOrderEta,
   calculateOrderTotals,
+  isManualOnlinePaymentMethod,
   makeId,
   reservationsOverlap,
 } from './utils';
 import type {
+  AppNotification,
   DeliveryStatus,
   DiningTable,
+  DriverAvailability,
   Expense,
   Ingredient,
   InvitableRole,
@@ -33,6 +38,7 @@ import type {
   Order,
   OrderHistoryEvent,
   OrderItemSnapshot,
+  OrderReceiptDoc,
   OrderStatus,
   OrderTrackingDoc,
   OrderType,
@@ -210,6 +216,7 @@ export async function createRestaurantOrder(params: {
   paymentMethod?: PaymentMethod;
   paymentReference?: string;
   paymentStatus?: PaymentStatus;
+  paymentReceipt?: { dataUrl: string; mimeType: 'image/jpeg' | 'image/png' | 'image/webp' };
   notes?: string;
   loyaltyPointsToRedeem?: number;
   actorUid?: string;
@@ -272,8 +279,17 @@ export async function createRestaurantOrder(params: {
   );
 
   const orderedAt = new Date().toISOString();
+  const hasReceipt = Boolean(params.paymentReceipt && isManualOnlinePaymentMethod(params.paymentMethod));
   const isPaid = params.source === 'pos' && params.paymentStatus === 'paid';
   const initialStatus: OrderStatus = params.source === 'qr_menu' ? 'pending' : isPaid ? 'confirmed' : 'pending';
+  const initialPaymentStatus: PaymentStatus =
+    params.source === 'qr_menu'
+      ? isManualOnlinePaymentMethod(params.paymentMethod)
+        ? hasReceipt
+          ? 'awaiting_verification'
+          : 'pending_payment'
+        : 'unpaid'
+      : params.paymentStatus || 'unpaid';
   const initialDeliveryStatus: DeliveryStatus | undefined =
     params.orderType === 'delivery' ? 'awaiting_assignment' : undefined;
   const history: OrderHistoryEvent[] = [
@@ -281,7 +297,12 @@ export async function createRestaurantOrder(params: {
       status: initialStatus,
       at: orderedAt,
       actor: params.actorName,
-      note: params.source === 'qr_menu' ? 'Submitted via QR digital menu' : 'Created at POS',
+      note:
+        params.source === 'qr_menu'
+          ? hasReceipt
+            ? 'Submitted via QR menu with payment receipt (awaiting verification)'
+            : 'Submitted via QR digital menu'
+          : 'Created at POS',
     },
   ];
 
@@ -298,7 +319,8 @@ export async function createRestaurantOrder(params: {
     taxAmount: math.taxAmount,
     deliveryFee: math.deliveryFee,
     total: math.total,
-    paymentStatus: params.source === 'qr_menu' ? 'unpaid' : params.paymentStatus || 'unpaid',
+    paymentStatus: initialPaymentStatus,
+    ...(hasReceipt ? { paymentReceiptUploaded: true } : {}),
     status: initialStatus,
     etaMinMinutes: eta.minMinutes,
     etaMaxMinutes: eta.maxMinutes,
@@ -331,7 +353,7 @@ export async function createRestaurantOrder(params: {
 
   try {
     if (trackingToken) {
-      // Atomic batch creates both the internal order and the zero-PII public tracking doc
+      // Atomic batch creates internal order, public tracking doc, and optional protected receipt doc
       const trackingDoc: Record<string, unknown> = {
         token: trackingToken,
         restaurantId: rid,
@@ -348,7 +370,8 @@ export async function createRestaurantOrder(params: {
         taxAmount: math.taxAmount,
         deliveryFee: math.deliveryFee,
         total: math.total,
-        paymentStatus: 'unpaid',
+        paymentStatus: initialPaymentStatus,
+        ...(hasReceipt ? { paymentReceiptUploaded: true } : {}),
         status: 'pending',
         etaMinMinutes: eta.minMinutes,
         etaMaxMinutes: eta.maxMinutes,
@@ -366,6 +389,35 @@ export async function createRestaurantOrder(params: {
       const batch = writeBatch(db);
       batch.set(doc(db, 'restaurants', rid, 'orders', orderId), orderDoc);
       batch.set(doc(db, 'order_tracking', trackingToken), trackingDoc);
+      if (hasReceipt && params.paymentReceipt && params.paymentMethod) {
+        const receiptDoc: Record<string, unknown> = {
+          id: 'latest',
+          restaurantId: rid,
+          orderId,
+          paymentMethod: params.paymentMethod,
+          ...(params.paymentReference ? { reference: params.paymentReference.slice(0, 120) } : {}),
+          mimeType: params.paymentReceipt.mimeType,
+          dataUrl: params.paymentReceipt.dataUrl,
+          uploadedAt: orderedAt,
+          createdAt: serverTimestamp(),
+        };
+        batch.set(doc(db, 'restaurants', rid, 'orders', orderId, 'receipts', 'latest'), receiptDoc);
+      }
+      await batch.commit();
+    } else if (hasReceipt && params.paymentReceipt && params.paymentMethod) {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'restaurants', rid, 'orders', orderId), orderDoc);
+      batch.set(doc(db, 'restaurants', rid, 'orders', orderId, 'receipts', 'latest'), {
+        id: 'latest',
+        restaurantId: rid,
+        orderId,
+        paymentMethod: params.paymentMethod,
+        ...(params.paymentReference ? { reference: params.paymentReference.slice(0, 120) } : {}),
+        mimeType: params.paymentReceipt.mimeType,
+        dataUrl: params.paymentReceipt.dataUrl,
+        uploadedAt: orderedAt,
+        createdAt: serverTimestamp(),
+      });
       await batch.commit();
     } else {
       await setDoc(doc(db, 'restaurants', rid, 'orders', orderId), orderDoc);
@@ -568,6 +620,7 @@ export async function updateOrderStatus(params: {
   nextStatus: OrderStatus;
   paymentStatus?: PaymentStatus;
   paymentMethod?: PaymentMethod;
+  rejectedReason?: string;
   actorUid: string;
   actorName: string;
   note?: string;
@@ -578,7 +631,16 @@ export async function updateOrderStatus(params: {
   const { restaurantId, order, nextStatus, actorUid, actorName } = params;
   const newHistory = [
     ...(order.history || []).slice(-18),
-    { status: nextStatus, at: new Date().toISOString(), actor: actorName, ...(params.note ? { note: params.note } : {}) },
+    {
+      status: nextStatus,
+      at: new Date().toISOString(),
+      actor: actorName,
+      ...(params.rejectedReason
+        ? { note: `Rejected: ${params.rejectedReason.slice(0, 180)}` }
+        : params.note
+        ? { note: params.note }
+        : {}),
+    },
   ];
   const updateData: Record<string, unknown> = {
     status: nextStatus,
@@ -587,6 +649,14 @@ export async function updateOrderStatus(params: {
   };
   if (params.paymentStatus) updateData.paymentStatus = params.paymentStatus;
   if (params.paymentMethod) updateData.paymentMethod = params.paymentMethod;
+  if (params.rejectedReason) updateData.rejectedReason = params.rejectedReason.slice(0, 230);
+  if (nextStatus === 'cancelled' && order.orderType === 'delivery') {
+    updateData.deliveryStatus = 'cancelled';
+  }
+  if (nextStatus === 'completed' && order.orderType === 'delivery') {
+    updateData.deliveryStatus = 'delivered';
+    updateData.deliveredAt = new Date().toISOString();
+  }
 
   try {
     const orderRef = doc(db, 'restaurants', restaurantId, 'orders', order.id);
@@ -601,6 +671,16 @@ export async function updateOrderStatus(params: {
       };
       if (params.paymentStatus) trackingUpdate.paymentStatus = params.paymentStatus;
       if (params.paymentMethod) trackingUpdate.paymentMethod = params.paymentMethod;
+      if (params.rejectedReason) trackingUpdate.rejectedReason = params.rejectedReason.slice(0, 230);
+      if (nextStatus === 'cancelled' && order.orderType === 'delivery') {
+        trackingUpdate.deliveryStatus = 'cancelled';
+        trackingUpdate.deliveryStaffPhone = deleteField();
+      }
+      if (nextStatus === 'completed' && order.orderType === 'delivery') {
+        trackingUpdate.deliveryStatus = 'delivered';
+        trackingUpdate.deliveredAt = updateData.deliveredAt;
+        trackingUpdate.deliveryStaffPhone = deleteField();
+      }
       batch.update(trackingRef, trackingUpdate);
       try {
         await batch.commit();
@@ -1039,62 +1119,157 @@ export async function acceptStaffInvitation(params: {
 
 export async function assignDeliveryStaff(params: {
   restaurantId: string;
+  restaurantName: string;
   order: Order;
   staffMember: RestaurantMember;
   actorUid: string;
   actorName: string;
+  expectedPreviousDriverUid?: string;
 }) {
-  const { restaurantId, order, staffMember, actorUid, actorName } = params;
+  const { restaurantId, restaurantName, order, staffMember, actorUid, actorName, expectedPreviousDriverUid } = params;
   const nowIso = new Date().toISOString();
-  const newHistory: OrderHistoryEvent[] = [
-    ...(order.history || []).slice(-25),
-    {
-      status: order.status,
-      at: nowIso,
-      actor: actorName,
-      note: `Assigned rider: ${staffMember.displayName}`,
-    },
-  ];
-  const orderUpdate: Record<string, unknown> = {
-    deliveryStatus: 'assigned' as DeliveryStatus,
-    deliveryStaffUid: staffMember.uid,
-    deliveryStaffName: staffMember.displayName.slice(0, 120),
-    assignedAt: nowIso,
-    history: newHistory,
-    updatedAt: serverTimestamp(),
-  };
-  if (staffMember.phone) orderUpdate.deliveryStaffPhone = staffMember.phone.slice(0, 40);
-
   const orderRef = doc(db, 'restaurants', restaurantId, 'orders', order.id);
+  const driverRef = doc(db, 'restaurants', restaurantId, 'members', staffMember.uid);
+  const hasValidToken = Boolean(order.trackingToken && /^[a-f0-9]{32,96}$/.test(order.trackingToken));
+  const trackingRef = hasValidToken ? doc(db, 'order_tracking', order.trackingToken!) : null;
+
   try {
-    if (order.trackingToken && /^[a-f0-9]{32,96}$/.test(order.trackingToken)) {
-      const batch = writeBatch(db);
-      batch.update(orderRef, orderUpdate);
-      batch.update(doc(db, 'order_tracking', order.trackingToken), {
+    let previousDriverUid = '';
+    await runTransaction(db, async (tx) => {
+      const [orderSnap, driverSnap, trackingSnap] = await Promise.all([
+        tx.get(orderRef),
+        tx.get(driverRef),
+        trackingRef ? tx.get(trackingRef) : Promise.resolve(null),
+      ]);
+
+      if (!orderSnap.exists()) {
+        throw new Error('This order no longer exists.');
+      }
+      const liveOrder = orderSnap.data() as Order;
+      if (liveOrder.restaurantId !== restaurantId) {
+        throw new Error('Order does not belong to this restaurant.');
+      }
+      if (liveOrder.orderType !== 'delivery') {
+        throw new Error('Only delivery orders can be assigned to a driver.');
+      }
+      if (liveOrder.status === 'cancelled' || liveOrder.status === 'completed') {
+        throw new Error('Cannot assign a driver to a completed or cancelled order.');
+      }
+
+      if (!driverSnap.exists()) {
+        throw new Error('Selected delivery driver was not found in this restaurant.');
+      }
+      const liveDriver = driverSnap.data() as RestaurantMember;
+      if (liveDriver.restaurantId !== restaurantId || liveDriver.role !== 'delivery') {
+        throw new Error('Selected user is not an authorized delivery driver for this restaurant.');
+      }
+      if (liveDriver.status !== 'active') {
+        throw new Error(`${liveDriver.displayName} is currently inactive and cannot receive deliveries.`);
+      }
+      if (liveDriver.availabilityStatus === 'offline') {
+        throw new Error(`${liveDriver.displayName} is currently Offline. Set them Available first or pick another driver.`);
+      }
+
+      previousDriverUid = liveOrder.deliveryStaffUid || '';
+      if (expectedPreviousDriverUid !== undefined && previousDriverUid !== expectedPreviousDriverUid) {
+        throw new Error('This order was just assigned or reassigned by another staff member. Please refresh and try again.');
+      }
+
+      const isReassign = Boolean(previousDriverUid && previousDriverUid !== liveDriver.uid);
+      const nextStatus: OrderStatus = liveOrder.status === 'pending' ? 'confirmed' : liveOrder.status;
+      const newHistory: OrderHistoryEvent[] = [
+        ...(liveOrder.history || []).slice(-25),
+        {
+          status: nextStatus,
+          at: nowIso,
+          actor: actorName,
+          note: isReassign
+            ? `Reassigned driver to ${liveDriver.displayName}`
+            : `Assigned driver: ${liveDriver.displayName}`,
+        },
+      ];
+
+      const orderUpdate: Record<string, unknown> = {
+        status: nextStatus,
         deliveryStatus: 'assigned' as DeliveryStatus,
-        deliveryStaffName: staffMember.displayName.slice(0, 120),
+        deliveryStaffUid: liveDriver.uid,
+        deliveryStaffName: liveDriver.displayName.slice(0, 120),
+        deliveryStaffPhone: (liveDriver.phone || '').slice(0, 40),
         assignedAt: nowIso,
         history: newHistory,
         updatedAt: serverTimestamp(),
-      });
-      try {
-        await batch.commit();
-      } catch {
-        await updateDoc(orderRef, orderUpdate);
+      };
+      tx.update(orderRef, orderUpdate);
+
+      if (trackingRef && trackingSnap?.exists()) {
+        tx.update(trackingRef, {
+          status: nextStatus,
+          deliveryStatus: 'assigned' as DeliveryStatus,
+          deliveryStaffName: liveDriver.displayName.slice(0, 120),
+          ...(liveDriver.phone ? { deliveryStaffPhone: liveDriver.phone.slice(0, 40) } : { deliveryStaffPhone: deleteField() }),
+          assignedAt: nowIso,
+          history: newHistory,
+          updatedAt: serverTimestamp(),
+        });
       }
-    } else {
-      await updateDoc(orderRef, orderUpdate);
-    }
+
+      // Real Firestore notification for the newly assigned driver
+      const newNotifId = makeId('notif');
+      tx.set(doc(db, 'restaurants', restaurantId, 'notifications', newNotifId), {
+        id: newNotifId,
+        restaurantId,
+        restaurantName: restaurantName.slice(0, 120),
+        recipientUid: liveDriver.uid,
+        type: isReassign ? 'delivery_reassigned' : 'delivery_assigned',
+        title: isReassign ? 'Delivery order reassigned to you' : 'New delivery assigned',
+        message: `Order #${liveOrder.orderNumber} for ${liveOrder.customerName || 'Customer'}${liveOrder.deliveryArea ? ` (${liveOrder.deliveryArea})` : ''}`,
+        orderId: liveOrder.id,
+        orderNumber: liveOrder.orderNumber,
+        ...(liveOrder.customerName ? { customerName: liveOrder.customerName.slice(0, 120) } : {}),
+        ...(liveOrder.deliveryArea ? { deliveryArea: liveOrder.deliveryArea.slice(0, 120) } : {}),
+        ...(liveOrder.customerAddress ? { deliveryAddress: liveOrder.customerAddress.slice(0, 290) } : {}),
+        orderAmount: liveOrder.total,
+        read: false,
+        createdAtIso: nowIso,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      // Notify previous driver when reassigned away from them
+      if (isReassign && previousDriverUid) {
+        const oldNotifId = makeId('notif');
+        tx.set(doc(db, 'restaurants', restaurantId, 'notifications', oldNotifId), {
+          id: oldNotifId,
+          restaurantId,
+          restaurantName: restaurantName.slice(0, 120),
+          recipientUid: previousDriverUid,
+          type: 'delivery_unassigned',
+          title: 'Order reassigned',
+          message: `Order #${liveOrder.orderNumber} was reassigned to another driver by ${actorName}.`,
+          orderId: liveOrder.id,
+          orderNumber: liveOrder.orderNumber,
+          orderAmount: liveOrder.total,
+          read: false,
+          createdAtIso: nowIso,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+
     await logAudit(
       restaurantId,
       actorUid,
       actorName,
-      'delivery_assigned',
+      previousDriverUid && previousDriverUid !== staffMember.uid ? 'delivery_reassigned' : 'delivery_assigned',
       'order',
       `${order.orderNumber} assigned to ${staffMember.displayName}`,
       order.id
     );
   } catch (err) {
+    if (err instanceof Error && !('code' in err)) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.UPDATE, orderRef.path);
   }
 }
@@ -1160,6 +1335,10 @@ export async function updateDeliveryStatus(params: {
   if (nextDeliveryStatus === 'delivered') {
     orderUpdate.deliveredAt = nowIso;
     trackingUpdate.deliveredAt = nowIso;
+    trackingUpdate.deliveryStaffPhone = deleteField();
+  }
+  if (nextDeliveryStatus === 'cancelled' || nextDeliveryStatus === 'failed_delivery') {
+    trackingUpdate.deliveryStaffPhone = deleteField();
   }
   if (params.note?.trim()) {
     orderUpdate.deliveryNotes = params.note.trim().slice(0, 290);
@@ -1200,6 +1379,221 @@ export async function updateDeliveryStatus(params: {
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, orderRef.path);
+  }
+}
+
+export async function getOrderReceipt(restaurantId: string, orderId: string): Promise<OrderReceiptDoc | null> {
+  try {
+    const snap = await getDoc(doc(db, 'restaurants', restaurantId, 'orders', orderId, 'receipts', 'latest'));
+    return snap.exists() ? (snap.data() as OrderReceiptDoc) : null;
+  } catch (err) {
+    console.warn('Could not fetch payment receipt:', err);
+    return null;
+  }
+}
+
+export async function verifyOrderPayment(params: {
+  restaurantId: string;
+  order: Order;
+  actorUid: string;
+  actorName: string;
+  products: MenuProduct[];
+  ingredients: Ingredient[];
+  earnPer100: number;
+  note?: string;
+}) {
+  const { restaurantId, order, actorUid, actorName } = params;
+  const nowIso = new Date().toISOString();
+  const nextStatus: OrderStatus = order.status === 'pending' ? 'confirmed' : order.status;
+  const newHistory: OrderHistoryEvent[] = [
+    ...(order.history || []).slice(-25),
+    {
+      status: nextStatus,
+      at: nowIso,
+      actor: actorName,
+      note: params.note?.trim() || 'Online payment receipt verified and marked Paid',
+    },
+  ];
+
+  const orderUpdate: Record<string, unknown> = {
+    paymentStatus: 'paid',
+    paymentVerifiedAt: nowIso,
+    paymentVerifiedByUid: actorUid,
+    paymentVerifiedByName: actorName.slice(0, 120),
+    paymentRejectReason: deleteField(),
+    status: nextStatus,
+    history: newHistory,
+    updatedAt: serverTimestamp(),
+  };
+  const trackingUpdate: Record<string, unknown> = {
+    paymentStatus: 'paid',
+    paymentRejectReason: deleteField(),
+    status: nextStatus,
+    history: newHistory,
+    updatedAt: serverTimestamp(),
+  };
+
+  const orderRef = doc(db, 'restaurants', restaurantId, 'orders', order.id);
+  try {
+    if (order.trackingToken && /^[a-f0-9]{32,96}$/.test(order.trackingToken)) {
+      const batch = writeBatch(db);
+      batch.update(orderRef, orderUpdate);
+      batch.update(doc(db, 'order_tracking', order.trackingToken), trackingUpdate);
+      try {
+        await batch.commit();
+      } catch {
+        await updateDoc(orderRef, orderUpdate);
+      }
+    } else {
+      await updateDoc(orderRef, orderUpdate);
+    }
+
+    if (!order.inventoryDeducted && nextStatus !== 'cancelled') {
+      await deductInventoryForOrder(restaurantId, order.id, order.orderNumber, order.items, params.products, params.ingredients, actorUid);
+    }
+    if (!order.loyaltyPointsAwarded && order.customerId && nextStatus !== 'cancelled') {
+      await applyCustomerOrderLoyalty(
+        restaurantId,
+        order.customerId,
+        order.id,
+        order.orderNumber,
+        order.total,
+        params.earnPer100,
+        0,
+        actorUid
+      );
+    }
+    await logAudit(restaurantId, actorUid, actorName, 'payment_verified', 'order', `Verified payment for ${order.orderNumber}`, order.id);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, orderRef.path);
+  }
+}
+
+export async function rejectOrderPayment(params: {
+  restaurantId: string;
+  order: Order;
+  reason: string;
+  actorUid: string;
+  actorName: string;
+}) {
+  const { restaurantId, order, reason, actorUid, actorName } = params;
+  const nowIso = new Date().toISOString();
+  const safeReason = (reason.trim() || 'Payment could not be verified. Please contact the restaurant.').slice(0, 230);
+  const newHistory: OrderHistoryEvent[] = [
+    ...(order.history || []).slice(-25),
+    {
+      status: order.status,
+      at: nowIso,
+      actor: actorName,
+      note: `Payment rejected: ${safeReason}`,
+    },
+  ];
+
+  const orderUpdate: Record<string, unknown> = {
+    paymentStatus: 'rejected',
+    paymentRejectReason: safeReason,
+    paymentVerifiedAt: nowIso,
+    paymentVerifiedByUid: actorUid,
+    paymentVerifiedByName: actorName.slice(0, 120),
+    history: newHistory,
+    updatedAt: serverTimestamp(),
+  };
+  const trackingUpdate: Record<string, unknown> = {
+    paymentStatus: 'rejected',
+    paymentRejectReason: safeReason,
+    history: newHistory,
+    updatedAt: serverTimestamp(),
+  };
+
+  const orderRef = doc(db, 'restaurants', restaurantId, 'orders', order.id);
+  try {
+    if (order.trackingToken && /^[a-f0-9]{32,96}$/.test(order.trackingToken)) {
+      const batch = writeBatch(db);
+      batch.update(orderRef, orderUpdate);
+      batch.update(doc(db, 'order_tracking', order.trackingToken), trackingUpdate);
+      try {
+        await batch.commit();
+      } catch {
+        await updateDoc(orderRef, orderUpdate);
+      }
+    } else {
+      await updateDoc(orderRef, orderUpdate);
+    }
+    await logAudit(restaurantId, actorUid, actorName, 'payment_rejected', 'order', `Rejected payment for ${order.orderNumber}: ${safeReason}`, order.id);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, orderRef.path);
+  }
+}
+
+export async function updateDriverProfile(params: {
+  restaurantId: string;
+  driverUid: string;
+  displayName: string;
+  phone?: string;
+  vehicleType?: string;
+  vehicleRegNo?: string;
+  deliveryZones?: string;
+  status: 'active' | 'inactive';
+  availabilityStatus: DriverAvailability;
+}) {
+  const ref = doc(db, 'restaurants', params.restaurantId, 'members', params.driverUid);
+  try {
+    await updateDoc(ref, {
+      displayName: params.displayName.trim().slice(0, 120),
+      phone: (params.phone || '').trim().slice(0, 40),
+      vehicleType: (params.vehicleType || '').trim().slice(0, 60),
+      vehicleRegNo: (params.vehicleRegNo || '').trim().slice(0, 40),
+      deliveryZones: (params.deliveryZones || '').trim().slice(0, 240),
+      status: params.status,
+      availabilityStatus: params.status === 'inactive' ? 'offline' : params.availabilityStatus,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, ref.path);
+  }
+}
+
+export async function setMyDriverAvailability(
+  restaurantId: string,
+  driverUid: string,
+  availabilityStatus: 'available' | 'offline'
+) {
+  const ref = doc(db, 'restaurants', restaurantId, 'members', driverUid);
+  try {
+    await updateDoc(ref, {
+      availabilityStatus,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, ref.path);
+  }
+}
+
+export async function markNotificationRead(restaurantId: string, notificationId: string) {
+  try {
+    await updateDoc(doc(db, 'restaurants', restaurantId, 'notifications', notificationId), {
+      read: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Could not mark notification read:', err);
+  }
+}
+
+export async function markAllNotificationsRead(restaurantId: string, notifications: AppNotification[]) {
+  const unread = notifications.filter((n) => !n.read);
+  if (unread.length === 0) return;
+  try {
+    const batch = writeBatch(db);
+    for (const n of unread.slice(0, 50)) {
+      batch.update(doc(db, 'restaurants', restaurantId, 'notifications', n.id), {
+        read: true,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (err) {
+    console.warn('Could not mark all notifications read:', err);
   }
 }
 

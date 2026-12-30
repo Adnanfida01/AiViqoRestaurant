@@ -4,20 +4,26 @@ import {
   Banknote,
   Bookmark,
   Building2,
+  Check,
   ChevronRight,
   Clock,
+  Copy,
   CreditCard,
   Flame,
   History,
   Loader2,
   Minus,
   Plus,
+  QrCode,
   Search,
   ShoppingBag,
   Smartphone,
+  Trash2,
   Truck,
+  Upload,
   Users,
 } from 'lucide-react';
+import { compressImageFile } from '../../lib/imageUpload';
 import { createRestaurantOrder, getPublicMenuBySlug } from '../../lib/restaurantService';
 import {
   getGuestOrders,
@@ -33,6 +39,7 @@ import {
   formatTime,
   getStatusBadgeClass,
   getStatusLabel,
+  isManualOnlinePaymentMethod,
 } from '../../lib/utils';
 import type {
   GuestOrderSummary,
@@ -84,6 +91,9 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
   const [deliveryInstructions, setDeliveryInstructions] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [paymentReference, setPaymentReference] = useState('');
+  const [paymentReceipt, setPaymentReceipt] = useState<{ dataUrl: string; mimeType: 'image/jpeg' | 'image/png' | 'image/webp' } | null>(null);
+  const [receiptBusy, setReceiptBusy] = useState(false);
+  const [copiedAccountKey, setCopiedAccountKey] = useState<string | null>(null);
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -146,44 +156,94 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
       list.push({
         key: 'cash',
         label: orderType === 'delivery' ? 'Cash on Delivery' : 'Cash at Restaurant',
-        sub: 'Pay in cash when receiving your order',
+        sub: 'Pay cash when receiving your order',
         icon: Banknote,
       });
     }
-    if (ps?.bankTransferEnabled) {
+    if (ps?.easypaisaEnabled && ps.easypaisaAccountNumber) {
+      list.push({
+        key: 'easypaisa',
+        label: 'Easypaisa',
+        sub: 'Transfer & upload receipt for staff verification',
+        icon: Smartphone,
+      });
+    }
+    if (ps?.jazzcashEnabled && ps.jazzcashAccountNumber) {
+      list.push({
+        key: 'jazzcash',
+        label: 'JazzCash',
+        sub: 'Transfer & upload receipt for staff verification',
+        icon: Smartphone,
+      });
+    }
+    if (ps?.bankTransferEnabled && ps.accountNumberOrIban) {
       list.push({
         key: 'bank',
         label: 'Bank Transfer',
-        sub: 'Transfer to restaurant bank account & share ref',
+        sub: 'Transfer to restaurant bank & share receipt',
         icon: Building2,
       });
     }
-    if (ps?.onlinePaymentEnabled) {
+    if (ps?.qrPaymentEnabled && ps.qrCodeUrl) {
       list.push({
-        key: 'online',
-        label: 'Online Payment',
-        sub: 'Wallet / manual verification (no live gateway yet)',
-        icon: Smartphone,
+        key: 'qr',
+        label: 'QR Code Payment',
+        sub: 'Scan QR to pay & attach screenshot',
+        icon: QrCode,
       });
     }
     if (ps?.cardEnabled) {
       list.push({
         key: 'card',
-        label: 'Debit / Credit Card',
-        sub: 'Card collected on POS machine (no online charge)',
+        label: 'Card on Delivery / Counter',
+        sub: 'Paid on physical POS machine (no online charge)',
         icon: CreditCard,
+      });
+    }
+    if (ps?.onlinePaymentEnabled && !ps.easypaisaEnabled && !ps.jazzcashEnabled && !ps.qrPaymentEnabled) {
+      list.push({
+        key: 'online',
+        label: 'Online Payment',
+        sub: 'Manual verification after transfer',
+        icon: Smartphone,
       });
     }
     if (list.length === 0) {
       list.push({
         key: 'cash',
         label: orderType === 'delivery' ? 'Cash on Delivery' : 'Cash at Restaurant',
-        sub: 'Pay in cash when receiving your order',
+        sub: 'Pay cash when receiving your order',
         icon: Banknote,
       });
     }
     return list;
   }, [menu?.paymentSettings, orderType]);
+
+  const handleCopyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedAccountKey(key);
+      setTimeout(() => setCopiedAccountKey(null), 1800);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
+
+  const handleReceiptSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMsg('');
+    setReceiptBusy(true);
+    try {
+      const compressed = await compressImageFile(file, { maxDim: 900, quality: 0.72 });
+      setPaymentReceipt({ dataUrl: compressed.dataUrl, mimeType: compressed.mimeType });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not process receipt image.');
+    } finally {
+      setReceiptBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (availablePaymentMethods.length > 0 && !availablePaymentMethods.some((m) => m.key === paymentMethod)) {
@@ -339,9 +399,14 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
         deliveryInstructions: orderType === 'delivery' ? deliveryInstructions.trim() || undefined : undefined,
         items: cart,
         paymentMethod,
-        paymentReference: (paymentMethod === 'bank' || paymentMethod === 'online') && paymentReference.trim()
-          ? paymentReference.trim()
-          : undefined,
+        paymentReference:
+          isManualOnlinePaymentMethod(paymentMethod) && paymentReference.trim()
+            ? paymentReference.trim()
+            : undefined,
+        paymentReceipt:
+          isManualOnlinePaymentMethod(paymentMethod) && paymentReceipt
+            ? paymentReceipt
+            : undefined,
         notes: notes.trim() || undefined,
         actorName: custName.trim(),
         productsCatalog: menu.products as MenuProduct[],
@@ -369,6 +434,7 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
       setNotes('');
       setDeliveryInstructions('');
       setPaymentReference('');
+      setPaymentReceipt(null);
       setCartOpen(false);
     } catch (err) {
       console.error(err);
@@ -1044,49 +1110,140 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
               })}
             </div>
 
-            {paymentMethod === 'bank' && menu.paymentSettings?.bankTransferEnabled && (
-              <div className="rounded-2xl border border-[#DCD8FC] bg-[#F5F4FC] p-3 text-xs space-y-1.5">
-                <p className="font-bold text-[#4E46C6]">Bank Transfer Details</p>
-                {menu.paymentSettings.bankName && (
-                  <p><span className="text-[#5F627A]">Bank:</span> <span className="font-semibold">{menu.paymentSettings.bankName}</span></p>
+            {isManualOnlinePaymentMethod(paymentMethod) && menu.paymentSettings && (
+              <div className="rounded-2xl border border-[#DCD8FC] bg-[#F5F4FC] p-3.5 text-xs space-y-2.5">
+                {paymentMethod === 'easypaisa' && (
+                  <>
+                    <p className="font-bold text-[#1F7A3E]">Easypaisa Payment Details</p>
+                    {menu.paymentSettings.easypaisaAccountName && (
+                      <p><span className="text-[#5F627A]">Account Title:</span> <span className="font-semibold text-[#1B1B2F]">{menu.paymentSettings.easypaisaAccountName}</span></p>
+                    )}
+                    {menu.paymentSettings.easypaisaAccountNumber && (
+                      <div className="flex items-center justify-between gap-2 rounded-xl bg-white px-3 py-2 border border-[#EAE9F4]">
+                        <span className="font-mono font-bold text-[#1B1B2F] select-all">{menu.paymentSettings.easypaisaAccountNumber}</span>
+                        <button type="button" onClick={() => handleCopyText('easypaisa', menu.paymentSettings!.easypaisaAccountNumber!)} className="inline-flex items-center gap-1 text-[11px] font-bold text-[#4E46C6]">
+                          {copiedAccountKey === 'easypaisa' ? <Check className="h-3.5 w-3.5 text-[#1F7A3E]" /> : <Copy className="h-3.5 w-3.5" />}
+                          {copiedAccountKey === 'easypaisa' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    )}
+                    {menu.paymentSettings.easypaisaQrUrl && (
+                      <img src={menu.paymentSettings.easypaisaQrUrl} alt="Easypaisa QR" className="mx-auto h-40 w-40 rounded-xl border border-[#EAE9F4] bg-white object-contain p-1.5" />
+                    )}
+                    {menu.paymentSettings.easypaisaInstructions && (
+                      <p className="text-[11px] text-[#5F627A]">{menu.paymentSettings.easypaisaInstructions}</p>
+                    )}
+                  </>
                 )}
-                {menu.paymentSettings.accountHolderName && (
-                  <p><span className="text-[#5F627A]">Account Title:</span> <span className="font-semibold">{menu.paymentSettings.accountHolderName}</span></p>
-                )}
-                {menu.paymentSettings.accountNumberOrIban && (
-                  <p><span className="text-[#5F627A]">Account / IBAN:</span> <span className="font-mono font-bold select-all">{menu.paymentSettings.accountNumberOrIban}</span></p>
-                )}
-                {menu.paymentSettings.bankInstructions && (
-                  <p className="text-[11px] text-[#5F627A]">{menu.paymentSettings.bankInstructions}</p>
-                )}
-                <input
-                  type="text"
-                  value={paymentReference}
-                  onChange={(e) => setPaymentReference(e.target.value)}
-                  placeholder="Transfer reference / transaction ID (optional)"
-                  className="mt-1 min-h-[38px] w-full rounded-xl border border-[#DCD8FC] bg-white px-3 text-xs focus:border-[#7E75E6] focus:outline-none"
-                />
-                <p className="text-[10px] font-semibold text-[#9C6500]">
-                  Status starts as Pending until restaurant staff verifies your transfer.
-                </p>
-              </div>
-            )}
 
-            {paymentMethod === 'online' && menu.paymentSettings?.onlinePaymentEnabled && (
-              <div className="rounded-2xl border border-[#F2D5E4] bg-[#FDF6FA] p-3 text-xs space-y-1.5">
-                <p className="font-bold text-[#B83268]">Online Payment Instructions</p>
-                <p className="text-[11px] text-[#5F627A]">
-                  {menu.paymentSettings.onlineInstructions || 'Please transfer using the restaurant wallet details and enter your transaction reference below.'}
-                </p>
+                {paymentMethod === 'jazzcash' && (
+                  <>
+                    <p className="font-bold text-[#B83268]">JazzCash Payment Details</p>
+                    {menu.paymentSettings.jazzcashAccountName && (
+                      <p><span className="text-[#5F627A]">Account Title:</span> <span className="font-semibold text-[#1B1B2F]">{menu.paymentSettings.jazzcashAccountName}</span></p>
+                    )}
+                    {menu.paymentSettings.jazzcashAccountNumber && (
+                      <div className="flex items-center justify-between gap-2 rounded-xl bg-white px-3 py-2 border border-[#EAE9F4]">
+                        <span className="font-mono font-bold text-[#1B1B2F] select-all">{menu.paymentSettings.jazzcashAccountNumber}</span>
+                        <button type="button" onClick={() => handleCopyText('jazzcash', menu.paymentSettings!.jazzcashAccountNumber!)} className="inline-flex items-center gap-1 text-[11px] font-bold text-[#4E46C6]">
+                          {copiedAccountKey === 'jazzcash' ? <Check className="h-3.5 w-3.5 text-[#1F7A3E]" /> : <Copy className="h-3.5 w-3.5" />}
+                          {copiedAccountKey === 'jazzcash' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    )}
+                    {menu.paymentSettings.jazzcashQrUrl && (
+                      <img src={menu.paymentSettings.jazzcashQrUrl} alt="JazzCash QR" className="mx-auto h-40 w-40 rounded-xl border border-[#EAE9F4] bg-white object-contain p-1.5" />
+                    )}
+                    {menu.paymentSettings.jazzcashInstructions && (
+                      <p className="text-[11px] text-[#5F627A]">{menu.paymentSettings.jazzcashInstructions}</p>
+                    )}
+                  </>
+                )}
+
+                {paymentMethod === 'bank' && (
+                  <>
+                    <p className="font-bold text-[#4E46C6]">Bank Transfer Details</p>
+                    {menu.paymentSettings.bankName && (
+                      <p><span className="text-[#5F627A]">Bank:</span> <span className="font-semibold text-[#1B1B2F]">{menu.paymentSettings.bankName}</span></p>
+                    )}
+                    {menu.paymentSettings.accountHolderName && (
+                      <p><span className="text-[#5F627A]">Account Title:</span> <span className="font-semibold text-[#1B1B2F]">{menu.paymentSettings.accountHolderName}</span></p>
+                    )}
+                    {menu.paymentSettings.bankBranch && (
+                      <p><span className="text-[#5F627A]">Branch:</span> <span className="font-semibold text-[#1B1B2F]">{menu.paymentSettings.bankBranch}</span></p>
+                    )}
+                    {menu.paymentSettings.accountNumberOrIban && (
+                      <div className="flex items-center justify-between gap-2 rounded-xl bg-white px-3 py-2 border border-[#EAE9F4]">
+                        <span className="font-mono font-bold text-[#1B1B2F] select-all truncate">{menu.paymentSettings.accountNumberOrIban}</span>
+                        <button type="button" onClick={() => handleCopyText('bank', menu.paymentSettings!.accountNumberOrIban!)} className="shrink-0 inline-flex items-center gap-1 text-[11px] font-bold text-[#4E46C6]">
+                          {copiedAccountKey === 'bank' ? <Check className="h-3.5 w-3.5 text-[#1F7A3E]" /> : <Copy className="h-3.5 w-3.5" />}
+                          {copiedAccountKey === 'bank' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    )}
+                    {menu.paymentSettings.bankInstructions && (
+                      <p className="text-[11px] text-[#5F627A]">{menu.paymentSettings.bankInstructions}</p>
+                    )}
+                  </>
+                )}
+
+                {paymentMethod === 'qr' && (
+                  <>
+                    <p className="font-bold text-[#4E46C6]">Scan QR Code to Pay</p>
+                    {menu.paymentSettings.qrAccountName && (
+                      <p><span className="text-[#5F627A]">Receiver:</span> <span className="font-semibold text-[#1B1B2F]">{menu.paymentSettings.qrAccountName}</span></p>
+                    )}
+                    {menu.paymentSettings.qrCodeUrl && (
+                      <img src={menu.paymentSettings.qrCodeUrl} alt="Payment QR Code" className="mx-auto h-44 w-44 rounded-xl border border-[#EAE9F4] bg-white object-contain p-2" />
+                    )}
+                    {menu.paymentSettings.qrInstructions && (
+                      <p className="text-[11px] text-[#5F627A]">{menu.paymentSettings.qrInstructions}</p>
+                    )}
+                  </>
+                )}
+
+                {paymentMethod === 'online' && (
+                  <>
+                    <p className="font-bold text-[#B83268]">Online Payment Instructions</p>
+                    <p className="text-[11px] text-[#5F627A]">
+                      {menu.paymentSettings.onlineInstructions || 'Please transfer using the restaurant wallet details and enter your transaction reference below.'}
+                    </p>
+                  </>
+                )}
+
                 <input
                   type="text"
                   value={paymentReference}
                   onChange={(e) => setPaymentReference(e.target.value)}
                   placeholder="Transaction ID / reference (optional)"
-                  className="mt-1 min-h-[38px] w-full rounded-xl border border-[#F2D5E4] bg-white px-3 text-xs focus:border-[#B83268] focus:outline-none"
+                  className="min-h-[38px] w-full rounded-xl border border-[#DCD8FC] bg-white px-3 text-xs focus:border-[#7E75E6] focus:outline-none"
                 />
-                <p className="text-[10px] font-semibold text-[#9C6500]">
-                  Manual verification only — no automated online gateway is charged here.
+
+                {/* Real receipt / screenshot uploader */}
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-semibold text-[#1B1B2F]">Upload Payment Receipt / Screenshot (optional)</span>
+                  {paymentReceipt ? (
+                    <div className="flex items-center gap-3 rounded-xl border border-[#EAE9F4] bg-white p-2">
+                      <img src={paymentReceipt.dataUrl} alt="Uploaded receipt preview" className="h-14 w-14 rounded-lg object-cover border border-[#EAE9F4]" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[11px] font-bold text-[#1F7A3E]">Receipt attached</p>
+                        <p className="text-[10px] text-[#5F627A]">Status will be Awaiting Verification</p>
+                      </div>
+                      <button type="button" onClick={() => setPaymentReceipt(null)} className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#FDECEC] px-2.5 text-[11px] font-bold text-[#B42318]">
+                        <Trash2 className="h-3.5 w-3.5" /> Remove
+                      </button>
+                    </div>
+                  ) : (
+                    <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-[#C7C2F5] bg-white px-3 py-2.5 text-xs font-bold text-[#4E46C6] hover:bg-[#FAF9FE]">
+                      {receiptBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+                      <span>{receiptBusy ? 'Preparing screenshot...' : 'Attach Payment Screenshot'}</span>
+                      <input type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" onChange={handleReceiptSelect} />
+                    </label>
+                  )}
+                </div>
+
+                <p className="rounded-xl bg-[#FEF7E0] px-2.5 py-1.5 text-[10px] font-semibold text-[#9C6500]">
+                  Uploading a receipt does not mark the order paid automatically. Restaurant staff will verify your payment manually.
                 </p>
               </div>
             )}

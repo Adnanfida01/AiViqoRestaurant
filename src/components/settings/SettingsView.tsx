@@ -1,11 +1,85 @@
 import React, { useEffect, useState } from 'react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
-import { Banknote, Building2, CreditCard, Database, Loader2, MessageCircle, Smartphone, Sparkles, Truck } from 'lucide-react';
+import {
+  Banknote,
+  Building2,
+  CreditCard,
+  Database,
+  Loader2,
+  MessageCircle,
+  QrCode,
+  ShieldAlert,
+  Smartphone,
+  Sparkles,
+  Trash2,
+  Truck,
+  Upload,
+} from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { db } from '../../lib/firebase';
+import { compressImageFile } from '../../lib/imageUpload';
 import { syncPublicMenu } from '../../lib/restaurantService';
 import type { DeliverySettings, PaymentSettings } from '../../types/restaurant';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
+
+interface QrUploaderProps {
+  label: string;
+  value: string;
+  onChange: (nextUrl: string) => void;
+  onError: (msg: string) => void;
+}
+
+const QrImageUploader: React.FC<QrUploaderProps> = ({ label, value, onChange, onError }) => {
+  const [uploading, setUploading] = useState(false);
+
+  const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploading(true);
+    try {
+      const result = await compressImageFile(file, { maxDim: 480, quality: 0.8, preferPng: true });
+      onChange(result.dataUrl);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Could not process QR image.');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  return (
+    <div className="space-y-1.5">
+      <span className="text-[11px] font-semibold text-[#1B1B2F]">{label}</span>
+      {value ? (
+        <div className="flex items-center gap-3 rounded-xl border border-[#EAE7FD] bg-white p-2.5">
+          <img src={value} alt={label} className="h-20 w-20 rounded-lg border border-[#EAE9F4] object-contain bg-white" />
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <p className="text-[11px] font-semibold text-[#1F7A3E]">QR code ready for checkout</p>
+            <div className="flex flex-wrap gap-2">
+              <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[#F5F4FC] px-2.5 py-1.5 text-[11px] font-bold text-[#4E46C6] hover:bg-[#EAE7FD]">
+                <Upload className="h-3 w-3" /> Replace
+                <input type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" onChange={handleFile} />
+              </label>
+              <button
+                type="button"
+                onClick={() => onChange('')}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#FDECEC] px-2.5 py-1.5 text-[11px] font-bold text-[#B42318]"
+              >
+                <Trash2 className="h-3 w-3" /> Remove
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-[#C7C2F5] bg-white px-3 py-3 text-xs font-bold text-[#4E46C6] hover:bg-[#FAF9FE]">
+          {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+          <span>{uploading ? 'Optimizing QR image...' : 'Upload QR Code Image (PNG / JPG / WebP)'}</span>
+          <input type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" onChange={handleFile} />
+        </label>
+      )}
+    </div>
+  );
+};
 
 export const SettingsView: React.FC = () => {
   const {
@@ -29,16 +103,34 @@ export const SettingsView: React.FC = () => {
   const [onlineOrdering, setOnlineOrdering] = useState(true);
   const [reservationsEnabled, setReservationsEnabled] = useState(true);
 
-  // Payment settings
+  // Payment settings (isolated per restaurant)
   const [cashEnabled, setCashEnabled] = useState(true);
+
+  const [easypaisaEnabled, setEasypaisaEnabled] = useState(false);
+  const [easypaisaAccountName, setEasypaisaAccountName] = useState('');
+  const [easypaisaAccountNumber, setEasypaisaAccountNumber] = useState('');
+  const [easypaisaInstructions, setEasypaisaInstructions] = useState('');
+  const [easypaisaQrUrl, setEasypaisaQrUrl] = useState('');
+
+  const [jazzcashEnabled, setJazzcashEnabled] = useState(false);
+  const [jazzcashAccountName, setJazzcashAccountName] = useState('');
+  const [jazzcashAccountNumber, setJazzcashAccountNumber] = useState('');
+  const [jazzcashInstructions, setJazzcashInstructions] = useState('');
+  const [jazzcashQrUrl, setJazzcashQrUrl] = useState('');
+
   const [bankTransferEnabled, setBankTransferEnabled] = useState(false);
-  const [onlinePaymentEnabled, setOnlinePaymentEnabled] = useState(false);
-  const [cardEnabled, setCardEnabled] = useState(false);
   const [bankName, setBankName] = useState('');
   const [accountHolderName, setAccountHolderName] = useState('');
   const [accountNumberOrIban, setAccountNumberOrIban] = useState('');
+  const [bankBranch, setBankBranch] = useState('');
   const [bankInstructions, setBankInstructions] = useState('');
-  const [onlineInstructions, setOnlineInstructions] = useState('');
+
+  const [qrPaymentEnabled, setQrPaymentEnabled] = useState(false);
+  const [qrAccountName, setQrAccountName] = useState('');
+  const [qrCodeUrl, setQrCodeUrl] = useState('');
+  const [qrInstructions, setQrInstructions] = useState('');
+
+  const [cardEnabled, setCardEnabled] = useState(false);
 
   // Delivery settings
   const [deliveryEnabled, setDeliveryEnabled] = useState(true);
@@ -66,14 +158,32 @@ export const SettingsView: React.FC = () => {
 
     const ps = activeRestaurant.paymentSettings;
     setCashEnabled(ps?.cashEnabled ?? true);
+
+    setEasypaisaEnabled(ps?.easypaisaEnabled ?? false);
+    setEasypaisaAccountName(ps?.easypaisaAccountName || '');
+    setEasypaisaAccountNumber(ps?.easypaisaAccountNumber || '');
+    setEasypaisaInstructions(ps?.easypaisaInstructions || '');
+    setEasypaisaQrUrl(ps?.easypaisaQrUrl || '');
+
+    setJazzcashEnabled(ps?.jazzcashEnabled ?? false);
+    setJazzcashAccountName(ps?.jazzcashAccountName || '');
+    setJazzcashAccountNumber(ps?.jazzcashAccountNumber || '');
+    setJazzcashInstructions(ps?.jazzcashInstructions || '');
+    setJazzcashQrUrl(ps?.jazzcashQrUrl || '');
+
     setBankTransferEnabled(ps?.bankTransferEnabled ?? false);
-    setOnlinePaymentEnabled(ps?.onlinePaymentEnabled ?? false);
-    setCardEnabled(ps?.cardEnabled ?? false);
     setBankName(ps?.bankName || '');
     setAccountHolderName(ps?.accountHolderName || '');
     setAccountNumberOrIban(ps?.accountNumberOrIban || '');
+    setBankBranch(ps?.bankBranch || '');
     setBankInstructions(ps?.bankInstructions || '');
-    setOnlineInstructions(ps?.onlineInstructions || '');
+
+    setQrPaymentEnabled(ps?.qrPaymentEnabled ?? false);
+    setQrAccountName(ps?.qrAccountName || '');
+    setQrCodeUrl(ps?.qrCodeUrl || '');
+    setQrInstructions(ps?.qrInstructions || '');
+
+    setCardEnabled(ps?.cardEnabled ?? false);
 
     const ds = activeRestaurant.deliverySettings;
     setDeliveryEnabled(ds?.deliveryEnabled ?? true);
@@ -90,22 +200,54 @@ export const SettingsView: React.FC = () => {
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (bankTransferEnabled && (!bankName.trim() || !accountNumberOrIban.trim())) {
-      toast('Enter bank name and account number / IBAN before enabling Bank Transfer.', 'error');
+    if (easypaisaEnabled && (!easypaisaAccountName.trim() || !easypaisaAccountNumber.trim())) {
+      toast('Enter Easypaisa account holder name and account number before enabling it.', 'error');
       return;
     }
+    if (jazzcashEnabled && (!jazzcashAccountName.trim() || !jazzcashAccountNumber.trim())) {
+      toast('Enter JazzCash account holder name and account number before enabling it.', 'error');
+      return;
+    }
+    if (bankTransferEnabled && (!bankName.trim() || !accountHolderName.trim() || !accountNumberOrIban.trim())) {
+      toast('Enter bank name, account title, and account number / IBAN before enabling Bank Transfer.', 'error');
+      return;
+    }
+    if (qrPaymentEnabled && (!qrCodeUrl.trim() || !qrAccountName.trim())) {
+      toast('Upload a QR code image and enter receiver name before enabling QR Code Payment.', 'error');
+      return;
+    }
+    if (!cashEnabled && !easypaisaEnabled && !jazzcashEnabled && !bankTransferEnabled && !qrPaymentEnabled && !cardEnabled) {
+      toast('Enable at least one payment method so customers can check out.', 'error');
+      return;
+    }
+
     setBusy(true);
     try {
       const paymentSettings: PaymentSettings = {
         cashEnabled,
+        easypaisaEnabled,
+        ...(easypaisaAccountName.trim() ? { easypaisaAccountName: easypaisaAccountName.trim().slice(0, 120) } : {}),
+        ...(easypaisaAccountNumber.trim() ? { easypaisaAccountNumber: easypaisaAccountNumber.trim().slice(0, 40) } : {}),
+        ...(easypaisaInstructions.trim() ? { easypaisaInstructions: easypaisaInstructions.trim().slice(0, 400) } : {}),
+        ...(easypaisaQrUrl ? { easypaisaQrUrl } : {}),
+        jazzcashEnabled,
+        ...(jazzcashAccountName.trim() ? { jazzcashAccountName: jazzcashAccountName.trim().slice(0, 120) } : {}),
+        ...(jazzcashAccountNumber.trim() ? { jazzcashAccountNumber: jazzcashAccountNumber.trim().slice(0, 40) } : {}),
+        ...(jazzcashInstructions.trim() ? { jazzcashInstructions: jazzcashInstructions.trim().slice(0, 400) } : {}),
+        ...(jazzcashQrUrl ? { jazzcashQrUrl } : {}),
         bankTransferEnabled,
-        onlinePaymentEnabled,
-        cardEnabled,
         ...(bankName.trim() ? { bankName: bankName.trim().slice(0, 100) } : {}),
         ...(accountHolderName.trim() ? { accountHolderName: accountHolderName.trim().slice(0, 120) } : {}),
         ...(accountNumberOrIban.trim() ? { accountNumberOrIban: accountNumberOrIban.trim().slice(0, 80) } : {}),
+        ...(bankBranch.trim() ? { bankBranch: bankBranch.trim().slice(0, 120) } : {}),
         ...(bankInstructions.trim() ? { bankInstructions: bankInstructions.trim().slice(0, 400) } : {}),
-        ...(onlineInstructions.trim() ? { onlineInstructions: onlineInstructions.trim().slice(0, 400) } : {}),
+        qrPaymentEnabled,
+        ...(qrAccountName.trim() ? { qrAccountName: qrAccountName.trim().slice(0, 120) } : {}),
+        ...(qrCodeUrl ? { qrCodeUrl } : {}),
+        ...(qrInstructions.trim() ? { qrInstructions: qrInstructions.trim().slice(0, 400) } : {}),
+        onlinePaymentEnabled: false,
+        cardEnabled,
+        cardGatewayConnected: false,
       };
       const safeEtaMin = Math.max(5, Math.min(240, Math.round(Number(deliveryEtaMin) || 20)));
       const safeEtaMax = Math.max(safeEtaMin + 5, Math.min(360, Math.round(Number(deliveryEtaMax) || 35)));
@@ -138,7 +280,7 @@ export const SettingsView: React.FC = () => {
       toast('Settings saved & QR menu synced.', 'success');
     } catch (err) {
       console.error(err);
-      toast('Could not save settings.', 'error');
+      toast('Could not save settings. Check image sizes and Firestore permissions.', 'error');
     } finally {
       setBusy(false);
     }
@@ -151,7 +293,7 @@ export const SettingsView: React.FC = () => {
           Restaurant Settings
         </h1>
         <p className="text-xs text-[#5D6078]">
-          Configure branding, tax rate, payment methods, delivery fees, ETA windows, and channels
+          Configure branding, tax rate, isolated payment methods, delivery fees, ETA windows, and channels
         </p>
       </div>
 
@@ -215,90 +357,194 @@ export const SettingsView: React.FC = () => {
           </div>
         </div>
 
-        {/* Payment Methods */}
+        {/* Configurable Online Payment Methods */}
         <div className="rounded-3xl border border-[#E7E7F2] bg-white p-6 space-y-4">
           <div>
             <h2 className="font-display text-base font-extrabold text-[#1A1A2E]">Payment Methods</h2>
             <p className="text-xs text-[#5D6078]">
-              Control which payment options appear during QR menu checkout. Online card charging requires connecting a live payment gateway backend.
+              Each restaurant configures its own accounts. Only enabled methods appear at checkout. Manual online payments always start as Pending Payment / Awaiting Verification until staff reviews and approves them.
             </p>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="flex items-start gap-3 rounded-2xl border border-[#E7E7F2] bg-[#FAF9FE] p-3.5 cursor-pointer">
-              <input type="checkbox" checked={cashEnabled} onChange={(e) => setCashEnabled(e.target.checked)} className="mt-0.5" />
+          {/* A. Cash on Delivery */}
+          <label className="flex items-start gap-3 rounded-2xl border border-[#E7E7F2] bg-[#FAF9FE] p-4 cursor-pointer">
+            <input type="checkbox" checked={cashEnabled} onChange={(e) => setCashEnabled(e.target.checked)} className="mt-0.5" />
+            <div>
+              <p className="flex items-center gap-1.5 text-xs font-bold text-[#1A1A2E]">
+                <Banknote className="h-4 w-4 text-[#1F7A3E]" /> A. Cash on Delivery / Counter
+              </p>
+              <p className="mt-0.5 text-[11px] text-[#5D6078]">Customer pays cash upon delivery, takeaway pickup, or table service.</p>
+            </div>
+          </label>
+
+          {/* B. Easypaisa */}
+          <div className="rounded-2xl border border-[#E7E7F2] bg-[#FAF9FE] p-4 space-y-3">
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input type="checkbox" checked={easypaisaEnabled} onChange={(e) => setEasypaisaEnabled(e.target.checked)} className="mt-0.5" />
               <div>
                 <p className="flex items-center gap-1.5 text-xs font-bold text-[#1A1A2E]">
-                  <Banknote className="h-3.5 w-3.5 text-[#1F7A3E]" /> Cash on Delivery / Counter
+                  <Smartphone className="h-4 w-4 text-[#1F7A3E]" /> B. Easypaisa
                 </p>
-                <p className="mt-0.5 text-[11px] text-[#5D6078]">Pay with cash upon pickup, table service, or delivery.</p>
+                <p className="mt-0.5 text-[11px] text-[#5D6078]">Show your Easypaisa account &amp; collect transaction ID or receipt screenshot.</p>
               </div>
             </label>
+            {easypaisaEnabled && (
+              <div className="space-y-3 border-t border-[#EAE9F4] pt-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="block">
+                    <span className="text-[11px] font-semibold">Account Holder Name *</span>
+                    <input value={easypaisaAccountName} onChange={(e) => setEasypaisaAccountName(e.target.value)} placeholder="e.g. Ayesha Malik" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11px] font-semibold">Easypaisa Account Number *</span>
+                    <input value={easypaisaAccountNumber} onChange={(e) => setEasypaisaAccountNumber(e.target.value)} placeholder="03XX-XXXXXXX" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 font-mono text-xs" />
+                  </label>
+                </div>
+                <label className="block">
+                  <span className="text-[11px] font-semibold">Payment Instructions (optional)</span>
+                  <input value={easypaisaInstructions} onChange={(e) => setEasypaisaInstructions(e.target.value)} placeholder="Send exact order total and upload screenshot." className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
+                </label>
+                <QrImageUploader
+                  label="Easypaisa QR Code (optional)"
+                  value={easypaisaQrUrl}
+                  onChange={setEasypaisaQrUrl}
+                  onError={(m) => toast(m, 'error')}
+                />
+              </div>
+            )}
+          </div>
 
-            <label className="flex items-start gap-3 rounded-2xl border border-[#E7E7F2] bg-[#FAF9FE] p-3.5 cursor-pointer">
+          {/* C. JazzCash */}
+          <div className="rounded-2xl border border-[#E7E7F2] bg-[#FAF9FE] p-4 space-y-3">
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input type="checkbox" checked={jazzcashEnabled} onChange={(e) => setJazzcashEnabled(e.target.checked)} className="mt-0.5" />
+              <div>
+                <p className="flex items-center gap-1.5 text-xs font-bold text-[#1A1A2E]">
+                  <Smartphone className="h-4 w-4 text-[#B83268]" /> C. JazzCash
+                </p>
+                <p className="mt-0.5 text-[11px] text-[#5D6078]">Show your JazzCash account &amp; collect transaction ID or receipt screenshot.</p>
+              </div>
+            </label>
+            {jazzcashEnabled && (
+              <div className="space-y-3 border-t border-[#EAE9F4] pt-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="block">
+                    <span className="text-[11px] font-semibold">Account Holder Name *</span>
+                    <input value={jazzcashAccountName} onChange={(e) => setJazzcashAccountName(e.target.value)} placeholder="e.g. Olive Kitchen" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11px] font-semibold">JazzCash Account Number *</span>
+                    <input value={jazzcashAccountNumber} onChange={(e) => setJazzcashAccountNumber(e.target.value)} placeholder="03XX-XXXXXXX" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 font-mono text-xs" />
+                  </label>
+                </div>
+                <label className="block">
+                  <span className="text-[11px] font-semibold">Payment Instructions (optional)</span>
+                  <input value={jazzcashInstructions} onChange={(e) => setJazzcashInstructions(e.target.value)} placeholder="Send exact order total and attach screenshot." className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
+                </label>
+                <QrImageUploader
+                  label="JazzCash QR Code (optional)"
+                  value={jazzcashQrUrl}
+                  onChange={setJazzcashQrUrl}
+                  onError={(m) => toast(m, 'error')}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* D. Bank Transfer */}
+          <div className="rounded-2xl border border-[#E7E7F2] bg-[#FAF9FE] p-4 space-y-3">
+            <label className="flex items-start gap-3 cursor-pointer">
               <input type="checkbox" checked={bankTransferEnabled} onChange={(e) => setBankTransferEnabled(e.target.checked)} className="mt-0.5" />
               <div>
                 <p className="flex items-center gap-1.5 text-xs font-bold text-[#1A1A2E]">
-                  <Building2 className="h-3.5 w-3.5 text-[#4E46C6]" /> Bank Transfer
+                  <Building2 className="h-4 w-4 text-[#4E46C6]" /> D. Bank Transfer
                 </p>
-                <p className="mt-0.5 text-[11px] text-[#5D6078]">Show your bank details &amp; collect customer transfer reference.</p>
+                <p className="mt-0.5 text-[11px] text-[#5D6078]">Show your bank account title, IBAN, and branch details for direct transfer.</p>
               </div>
             </label>
+            {bankTransferEnabled && (
+              <div className="space-y-3 border-t border-[#EAE9F4] pt-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="block">
+                    <span className="text-[11px] font-semibold">Bank Name *</span>
+                    <input value={bankName} onChange={(e) => setBankName(e.target.value)} placeholder="e.g. Meezan Bank" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11px] font-semibold">Account Title *</span>
+                    <input value={accountHolderName} onChange={(e) => setAccountHolderName(e.target.value)} placeholder="e.g. Olive & Ember Kitchen" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
+                  </label>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="block">
+                    <span className="text-[11px] font-semibold">Account Number / IBAN *</span>
+                    <input value={accountNumberOrIban} onChange={(e) => setAccountNumberOrIban(e.target.value)} placeholder="PK00 MEZN 0000 0000 0000 0000" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 font-mono text-xs" />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11px] font-semibold">Branch Details (optional)</span>
+                    <input value={bankBranch} onChange={(e) => setBankBranch(e.target.value)} placeholder="e.g. Gulberg III Branch, Lahore" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
+                  </label>
+                </div>
+                <label className="block">
+                  <span className="text-[11px] font-semibold">Payment Instructions (optional)</span>
+                  <input value={bankInstructions} onChange={(e) => setBankInstructions(e.target.value)} placeholder="Transfer exact amount and upload receipt screenshot." className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
+                </label>
+              </div>
+            )}
+          </div>
 
-            <label className="flex items-start gap-3 rounded-2xl border border-[#E7E7F2] bg-[#FAF9FE] p-3.5 cursor-pointer">
-              <input type="checkbox" checked={onlinePaymentEnabled} onChange={(e) => setOnlinePaymentEnabled(e.target.checked)} className="mt-0.5" />
+          {/* E. QR Code Payment */}
+          <div className="rounded-2xl border border-[#E7E7F2] bg-[#FAF9FE] p-4 space-y-3">
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input type="checkbox" checked={qrPaymentEnabled} onChange={(e) => setQrPaymentEnabled(e.target.checked)} className="mt-0.5" />
               <div>
                 <p className="flex items-center gap-1.5 text-xs font-bold text-[#1A1A2E]">
-                  <Smartphone className="h-3.5 w-3.5 text-[#B83268]" /> Online Payment (Manual Verify)
+                  <QrCode className="h-4 w-4 text-[#655BD6]" /> E. QR Code Payment
                 </p>
-                <p className="mt-0.5 text-[11px] text-[#5D6078]">JazzCash / EasyPaisa / Wallet instructions — staff verifies receipt.</p>
+                <p className="mt-0.5 text-[11px] text-[#5D6078]">Display a universal Raast / bank / wallet QR code for customers to scan and pay.</p>
               </div>
             </label>
+            {qrPaymentEnabled && (
+              <div className="space-y-3 border-t border-[#EAE9F4] pt-3">
+                <label className="block">
+                  <span className="text-[11px] font-semibold">Receiver / Account Name *</span>
+                  <input value={qrAccountName} onChange={(e) => setQrAccountName(e.target.value)} placeholder="e.g. Olive & Ember Kitchen" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
+                </label>
+                <QrImageUploader
+                  label="Payment QR Code Image *"
+                  value={qrCodeUrl}
+                  onChange={setQrCodeUrl}
+                  onError={(m) => toast(m, 'error')}
+                />
+                <label className="block">
+                  <span className="text-[11px] font-semibold">Payment Instructions (optional)</span>
+                  <input value={qrInstructions} onChange={(e) => setQrInstructions(e.target.value)} placeholder="Scan with any Raast / banking app and attach receipt." className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
+                </label>
+              </div>
+            )}
+          </div>
 
-            <label className="flex items-start gap-3 rounded-2xl border border-[#E7E7F2] bg-[#FAF9FE] p-3.5 cursor-pointer">
+          {/* F. Card / Payment Gateway */}
+          <div className="rounded-2xl border border-[#EAE9F4] bg-[#F8F8FB] p-4 space-y-2.5">
+            <label className="flex items-start gap-3 cursor-pointer">
               <input type="checkbox" checked={cardEnabled} onChange={(e) => setCardEnabled(e.target.checked)} className="mt-0.5" />
               <div>
                 <p className="flex items-center gap-1.5 text-xs font-bold text-[#1A1A2E]">
-                  <CreditCard className="h-3.5 w-3.5 text-[#5D6078]" /> Card on Delivery / Counter
+                  <CreditCard className="h-4 w-4 text-[#5D6078]" /> F. Card on Delivery / Counter (Physical POS)
                 </p>
-                <p className="mt-0.5 text-[11px] text-[#5D6078]">No online gateway connected — card collected via physical POS machine.</p>
+                <p className="mt-0.5 text-[11px] text-[#5D6078]">Driver or counter brings a card machine. No raw card details are ever collected in the browser.</p>
               </div>
             </label>
+            <div className="flex items-start gap-2 rounded-xl bg-[#FEF7E0] px-3 py-2 text-[11px] text-[#9C6500]">
+              <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                <strong>Online Card Gateway: Not Connected.</strong> Live automated card charging (e.g. Stripe / PayFast / Safepay) requires server-side API credentials &amp; webhook verification and is disabled until configured.
+              </span>
+            </div>
           </div>
 
-          {bankTransferEnabled && (
-            <div className="rounded-2xl border border-[#DCD8FC] bg-[#F5F4FC] p-4 space-y-3">
-              <p className="text-xs font-bold text-[#4E46C6]">Bank Transfer Details (Visible at Customer Checkout)</p>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <label className="block">
-                  <span className="text-[11px] font-semibold">Bank Name *</span>
-                  <input value={bankName} onChange={(e) => setBankName(e.target.value)} placeholder="e.g. Meezan Bank" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
-                </label>
-                <label className="block">
-                  <span className="text-[11px] font-semibold">Account Holder Name</span>
-                  <input value={accountHolderName} onChange={(e) => setAccountHolderName(e.target.value)} placeholder="e.g. Olive & Ember Kitchen" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
-                </label>
-              </div>
-              <label className="block">
-                <span className="text-[11px] font-semibold">Account Number / IBAN *</span>
-                <input value={accountNumberOrIban} onChange={(e) => setAccountNumberOrIban(e.target.value)} placeholder="PK00 MEZN 0000 0000 0000 0000" className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 font-mono text-xs" />
-              </label>
-              <label className="block">
-                <span className="text-[11px] font-semibold">Payment Instructions</span>
-                <input value={bankInstructions} onChange={(e) => setBankInstructions(e.target.value)} placeholder="Transfer exact amount and enter your reference ID." className="mt-1 min-h-[38px] w-full rounded-xl border border-[#E7E7F2] bg-white px-3 text-xs" />
-              </label>
-            </div>
-          )}
-
-          {onlinePaymentEnabled && (
-            <div className="rounded-2xl border border-[#F2D5E4] bg-[#FDF6FA] p-4 space-y-2">
-              <p className="text-xs font-bold text-[#B83268]">Online Wallet / Payment Instructions</p>
-              <input value={onlineInstructions} onChange={(e) => setOnlineInstructions(e.target.value)} placeholder="e.g. JazzCash / EasyPaisa: 0300-1234567 — share transaction ID at checkout." className="min-h-[38px] w-full rounded-xl border border-[#F2D5E4] bg-white px-3 text-xs" />
-              <p className="text-[11px] text-[#7A3555]">
-                Orders placed with Online Payment or Bank Transfer always start as <span className="font-bold">Pending / Unpaid</span> until staff verifies payment. Automated card/wallet webhooks are not yet connected.
-              </p>
-            </div>
-          )}
+          <p className="text-[11px] text-[#5D6078]">
+            QR images are automatically optimized and stored securely in Firestore. For high-resolution long-term storage, enable Firebase Storage and deploy <span className="font-mono">storage.rules</span>.
+          </p>
         </div>
 
         {/* Delivery Charges & ETA */}

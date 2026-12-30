@@ -15,8 +15,17 @@ export type SubscriptionPlan = 'starter' | 'growth' | 'enterprise';
 
 export type OrderSource = 'pos' | 'qr_menu';
 export type OrderType = 'dine_in' | 'takeaway' | 'delivery';
-export type PaymentMethod = 'cash' | 'card' | 'online' | 'easypaisa' | 'jazzcash' | 'bank';
-export type PaymentStatus = 'unpaid' | 'paid' | 'failed' | 'refunded';
+export type PaymentMethod = 'cash' | 'card' | 'online' | 'easypaisa' | 'jazzcash' | 'bank' | 'qr';
+export type PaymentStatus =
+  | 'unpaid'
+  | 'pending_payment'
+  | 'payment_submitted'
+  | 'awaiting_verification'
+  | 'paid'
+  | 'rejected'
+  | 'failed'
+  | 'refunded';
+export type DriverAvailability = 'available' | 'busy' | 'offline';
 export type DeliveryStatus =
   | 'awaiting_assignment'
   | 'assigned'
@@ -74,14 +83,30 @@ export interface UserProfile {
 
 export interface PaymentSettings {
   cashEnabled: boolean;
+  easypaisaEnabled?: boolean;
+  easypaisaAccountName?: string;
+  easypaisaAccountNumber?: string;
+  easypaisaInstructions?: string;
+  easypaisaQrUrl?: string;
+  jazzcashEnabled?: boolean;
+  jazzcashAccountName?: string;
+  jazzcashAccountNumber?: string;
+  jazzcashInstructions?: string;
+  jazzcashQrUrl?: string;
   bankTransferEnabled: boolean;
-  onlinePaymentEnabled: boolean;
-  cardEnabled: boolean;
   bankName?: string;
   accountHolderName?: string;
   accountNumberOrIban?: string;
+  bankBranch?: string;
   bankInstructions?: string;
+  qrPaymentEnabled?: boolean;
+  qrAccountName?: string;
+  qrCodeUrl?: string;
+  qrInstructions?: string;
+  onlinePaymentEnabled: boolean;
   onlineInstructions?: string;
+  cardEnabled: boolean;
+  cardGatewayConnected?: boolean;
 }
 
 export interface DeliverySettings {
@@ -135,6 +160,7 @@ export interface RestaurantMember {
   vehicleType?: string;
   vehicleRegNo?: string;
   deliveryZones?: string;
+  availabilityStatus?: DriverAvailability;
   inviteToken?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -279,6 +305,12 @@ export interface Order {
   paymentMethod?: PaymentMethod;
   paymentReference?: string;
   paymentStatus: PaymentStatus;
+  paymentReceiptUploaded?: boolean;
+  paymentVerifiedAt?: string;
+  paymentVerifiedByUid?: string;
+  paymentVerifiedByName?: string;
+  paymentRejectReason?: string;
+  rejectedReason?: string;
   status: OrderStatus;
   deliveryStatus?: DeliveryStatus;
   deliveryStaffUid?: string;
@@ -325,9 +357,13 @@ export interface OrderTrackingDoc {
   paymentMethod?: PaymentMethod;
   paymentReference?: string;
   paymentStatus: PaymentStatus;
+  paymentReceiptUploaded?: boolean;
+  paymentRejectReason?: string;
+  rejectedReason?: string;
   status: OrderStatus;
   deliveryStatus?: DeliveryStatus;
   deliveryStaffName?: string;
+  deliveryStaffPhone?: string;
   assignedAt?: string;
   pickedUpAt?: string;
   deliveredAt?: string;
@@ -338,6 +374,45 @@ export interface OrderTrackingDoc {
   orderedAt: string;
   history?: OrderHistoryEvent[];
   updatedAt?: unknown;
+}
+
+export interface OrderReceiptDoc {
+  id: string;
+  restaurantId: string;
+  orderId: string;
+  paymentMethod: PaymentMethod;
+  reference?: string;
+  mimeType: string;
+  dataUrl: string;
+  uploadedAt: string;
+  createdAt?: unknown;
+}
+
+export type AppNotificationType =
+  | 'delivery_assigned'
+  | 'delivery_reassigned'
+  | 'delivery_unassigned'
+  | 'order_update'
+  | 'payment_submitted';
+
+export interface AppNotification {
+  id: string;
+  restaurantId: string;
+  restaurantName: string;
+  recipientUid: string;
+  type: AppNotificationType;
+  title: string;
+  message: string;
+  orderId: string;
+  orderNumber: string;
+  customerName?: string;
+  deliveryArea?: string;
+  deliveryAddress?: string;
+  orderAmount?: number;
+  read: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+  createdAtIso: string;
 }
 
 export interface GuestOrderSummary {

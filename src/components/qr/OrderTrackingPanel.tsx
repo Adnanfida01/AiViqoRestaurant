@@ -9,6 +9,7 @@ import {
   Copy,
   Flame,
   MessageCircle,
+  Phone,
   ReceiptText,
   Truck,
   XCircle,
@@ -247,21 +248,13 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
 
         <p className="mt-3 text-xs font-semibold text-[#1B1B2F]">{statusMessage}</p>
 
-        {/* ETA & Rider Info */}
-        {!isCancelled && tracking.status !== 'completed' && (tracking.etaMinMinutes || tracking.deliveryStaffName) && (
+        {/* ETA Info */}
+        {!isCancelled && tracking.status !== 'completed' && tracking.etaMinMinutes && tracking.etaMaxMinutes && (
           <div className="mt-3 flex flex-wrap gap-2">
-            {tracking.etaMinMinutes && tracking.etaMaxMinutes && (
-              <span className="inline-flex items-center gap-1.5 rounded-xl bg-white/90 px-3 py-1.5 text-[11px] font-bold text-[#1B1B2F]">
-                <Clock className="h-3.5 w-3.5 text-[#7E75E6]" />
-                ETA: {tracking.etaMinMinutes}–{tracking.etaMaxMinutes} min
-              </span>
-            )}
-            {isDelivery && tracking.deliveryStaffName && (
-              <span className="inline-flex items-center gap-1.5 rounded-xl bg-white/90 px-3 py-1.5 text-[11px] font-bold text-[#4E46C6]">
-                <Bike className="h-3.5 w-3.5" />
-                Rider: {tracking.deliveryStaffName}
-              </span>
-            )}
+            <span className="inline-flex items-center gap-1.5 rounded-xl bg-white/90 px-3 py-1.5 text-[11px] font-bold text-[#1B1B2F]">
+              <Clock className="h-3.5 w-3.5 text-[#7E75E6]" />
+              ETA: {tracking.etaMinMinutes}–{tracking.etaMaxMinutes} min
+            </span>
           </div>
         )}
 
@@ -319,18 +312,72 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
         )}
       </div>
 
+      {/* Assigned Delivery Driver Card (visible ONLY after assignment while delivery is active) */}
+      {isDelivery &&
+        tracking.deliveryStaffName &&
+        !isCancelled &&
+        tracking.status !== 'completed' &&
+        tracking.deliveryStatus !== 'delivered' && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#CFC9FC] bg-[#EAE7FD]/60 px-4 py-3.5">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-white text-[#4E46C6] shadow-xs">
+                <Bike className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-[#5F627A]">
+                  Assigned Delivery Driver
+                </p>
+                <p className="truncate text-sm font-extrabold text-[#1B1B2F]">
+                  {tracking.deliveryStaffName}
+                </p>
+                {tracking.deliveryStaffPhone && (
+                  <p className="font-mono text-xs font-semibold text-[#4E46C6] tabular-nums">
+                    {tracking.deliveryStaffPhone}
+                  </p>
+                )}
+              </div>
+            </div>
+            {tracking.deliveryStaffPhone && (
+              <a
+                href={`tel:${tracking.deliveryStaffPhone}`}
+                className="btn-press inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl bg-[#4E46C6] px-4 text-xs font-bold text-white shadow-xs hover:bg-[#3F37AE]"
+              >
+                <Phone className="h-3.5 w-3.5" />
+                <span>Call Driver</span>
+              </a>
+            )}
+          </div>
+        )}
+
       {/* Payment Meta */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#EAE9F4] bg-white px-4 py-3 text-xs">
-        <div>
-          <span className="text-[#5F627A]">Payment: </span>
-          <span className="font-bold text-[#1B1B2F]">{getPaymentMethodLabel(tracking.paymentMethod)}</span>
-          {tracking.paymentReference && (
-            <span className="ml-1.5 font-mono text-[10px] text-[#5F627A]">Ref: {tracking.paymentReference}</span>
-          )}
+      <div className="rounded-2xl border border-[#EAE9F4] bg-white px-4 py-3 text-xs space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="text-[#5F627A]">Payment: </span>
+            <span className="font-bold text-[#1B1B2F]">{getPaymentMethodLabel(tracking.paymentMethod)}</span>
+            {tracking.paymentReference && (
+              <span className="ml-1.5 font-mono text-[10px] text-[#5F627A]">Ref: {tracking.paymentReference}</span>
+            )}
+          </div>
+          <span className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${getPaymentStatusBadgeClass(tracking.paymentStatus)}`}>
+            {getPaymentStatusLabel(tracking.paymentStatus)}
+          </span>
         </div>
-        <span className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${getPaymentStatusBadgeClass(tracking.paymentStatus)}`}>
-          {getPaymentStatusLabel(tracking.paymentStatus)}
-        </span>
+        {tracking.paymentReceiptUploaded && (tracking.paymentStatus === 'awaiting_verification' || tracking.paymentStatus === 'payment_submitted') && (
+          <p className="text-[11px] font-medium text-[#0369A1]">
+            Receipt received. Waiting for restaurant staff to verify your payment.
+          </p>
+        )}
+        {tracking.paymentStatus === 'rejected' && tracking.paymentRejectReason && (
+          <p className="rounded-lg bg-[#FDECEC] px-2.5 py-1.5 text-[11px] font-semibold text-[#B42318]">
+            Payment note: {tracking.paymentRejectReason}
+          </p>
+        )}
+        {isCancelled && tracking.rejectedReason && (
+          <p className="rounded-lg bg-[#FDECEC] px-2.5 py-1.5 text-[11px] font-semibold text-[#B42318]">
+            Reason: {tracking.rejectedReason}
+          </p>
+        )}
       </div>
 
       {/* Order Summary Items */}
@@ -440,18 +487,27 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
           <span>{copied ? 'Link Copied!' : 'Copy Tracking Link'}</span>
         </button>
         {tracking.restaurantPhone && (
-          <a
-            href={buildWhatsAppLink(
-              tracking.restaurantPhone,
-              `Hi ${tracking.restaurantName}, checking on my order #${tracking.orderNumber} (${formatCurrency(tracking.total, tracking.currency)}).`
-            )}
-            target="_blank"
-            rel="noreferrer"
-            className="btn-press inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl bg-[#1F7A3E] px-4 text-xs font-bold text-white hover:bg-[#166534]"
-          >
-            <MessageCircle className="h-4 w-4" />
-            <span>Contact Restaurant</span>
-          </a>
+          <>
+            <a
+              href={`tel:${tracking.restaurantPhone}`}
+              className="btn-press inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl border border-[#EAE9F4] bg-white px-4 text-xs font-bold text-[#1B1B2F] hover:bg-[#F5F4FC]"
+            >
+              <Phone className="h-4 w-4 text-[#4E46C6]" />
+              <span>Call Restaurant</span>
+            </a>
+            <a
+              href={buildWhatsAppLink(
+                tracking.restaurantPhone,
+                `Hi ${tracking.restaurantName}, checking on my order #${tracking.orderNumber} (${formatCurrency(tracking.total, tracking.currency)}).`
+              )}
+              target="_blank"
+              rel="noreferrer"
+              className="btn-press inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl bg-[#1F7A3E] px-4 text-xs font-bold text-white hover:bg-[#166534]"
+            >
+              <MessageCircle className="h-4 w-4" />
+              <span>WhatsApp</span>
+            </a>
+          </>
         )}
       </div>
     </div>

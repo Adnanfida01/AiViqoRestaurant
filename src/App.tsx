@@ -41,7 +41,8 @@ import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { SectionFallback } from './components/ui/Skeleton';
 import { extractInviteTokenFromLocation, getDefaultSectionForRole } from './lib/appUrl';
 import { DEMO_RESTAURANT_SLUG } from './lib/demoSeed';
-import { getRoleLabel } from './lib/utils';
+import { markAllNotificationsRead, markNotificationRead } from './lib/restaurantService';
+import { formatTime, getRoleLabel } from './lib/utils';
 import type { AppSection, StaffInvitation, UserRole } from './types/restaurant';
 
 // Lazy-load secondary views to trim initial bundle size
@@ -181,6 +182,8 @@ const MainShell: React.FC = () => {
     language,
     setLanguage,
     orders,
+    notifications,
+    setFocusedOrderId,
     logout,
     resetDemoData,
     createFirstRestaurant,
@@ -192,6 +195,7 @@ const MainShell: React.FC = () => {
 
   const [section, setSection] = useState<AppSection>('dashboard');
   const [mobileDrawer, setMobileDrawer] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
   const [selectedDateIso, setSelectedDateIso] = useState<string>(() => toLocalIso(new Date()));
 
   // First-time restaurant onboarding form state
@@ -334,6 +338,13 @@ const MainShell: React.FC = () => {
     () => orders.filter((o) => ['pending', 'confirmed', 'preparing'].includes(o.status)).length,
     [orders]
   );
+
+  const myUnreadNotifications = useMemo(
+    () =>
+      notifications.filter((n) => !n.read && (!firebaseUser || n.recipientUid === firebaseUser.uid)),
+    [notifications, firebaseUser]
+  );
+  const bellBadgeCount = activeRole === 'delivery' ? myUnreadNotifications.length : myUnreadNotifications.length || pendingKitchenCount;
 
   const isMintSection = MINT_SECTIONS.includes(section);
   const sectionMeta = NAV_ITEMS.find((i) => i.id === section);
@@ -759,22 +770,89 @@ const MainShell: React.FC = () => {
                 <Search className="h-4 w-4" />
               </button>
 
-              <button
-                type="button"
-                onClick={() => navigate('kitchen')}
-                title="Kitchen Display queue"
-                aria-label="Open Kitchen Display"
-                className={`relative flex h-10 w-10 items-center justify-center rounded-full text-[#1B1B2F] transition-colors hover:bg-white ${
-                  isMintSection ? 'bg-[#B0E69E]' : 'bg-[#CCC6FC]'
-                }`}
-              >
-                <Bell className="h-4 w-4" />
-                {pendingKitchenCount > 0 && (
-                  <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#EE6C9C] px-1 font-mono text-[9px] font-bold text-white ring-2 ring-white tabular-nums">
-                    {pendingKitchenCount}
-                  </span>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setNotifOpen((v) => !v)}
+                  title="Notifications"
+                  aria-label="Open Notifications"
+                  className={`relative flex h-10 w-10 items-center justify-center rounded-full text-[#1B1B2F] transition-colors hover:bg-white ${
+                    isMintSection ? 'bg-[#B0E69E]' : 'bg-[#CCC6FC]'
+                  }`}
+                >
+                  <Bell className="h-4 w-4" />
+                  {bellBadgeCount > 0 && (
+                    <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#EE6C9C] px-1 font-mono text-[9px] font-bold text-white ring-2 ring-white tabular-nums">
+                      {bellBadgeCount}
+                    </span>
+                  )}
+                </button>
+
+                {notifOpen && (
+                  <>
+                    <div className="fixed inset-0 z-40" onClick={() => setNotifOpen(false)} />
+                    <div className="absolute right-0 top-12 z-50 w-80 max-w-[calc(100vw-2rem)] rounded-3xl border border-[#EAE9F4] bg-white p-3 shadow-dock">
+                      <div className="flex items-center justify-between px-2 pb-2 border-b border-[#F2F1FA]">
+                        <p className="font-display text-xs font-extrabold text-[#1B1B2F]">Notifications</p>
+                        {myUnreadNotifications.length > 0 && activeRestaurant && (
+                          <button
+                            type="button"
+                            onClick={() => markAllNotificationsRead(activeRestaurant.id, myUnreadNotifications)}
+                            className="text-[10px] font-bold text-[#4E46C6] hover:underline"
+                          >
+                            Mark all read
+                          </button>
+                        )}
+                      </div>
+                      <div className="mt-2 max-h-72 space-y-1.5 overflow-y-auto">
+                        {notifications.length === 0 ? (
+                          <div className="px-3 py-5 text-center text-xs text-[#5F627A]">
+                            <p>No alerts yet.</p>
+                            {activeRole !== 'delivery' && pendingKitchenCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setNotifOpen(false);
+                                  navigate('kitchen');
+                                }}
+                                className="mt-2 inline-flex rounded-xl bg-[#EAE7FD] px-3 py-1.5 text-[11px] font-bold text-[#4E46C6]"
+                              >
+                                Open Kitchen Queue ({pendingKitchenCount})
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          notifications.slice(0, 12).map((n) => (
+                            <button
+                              key={n.id}
+                              type="button"
+                              onClick={() => {
+                                setNotifOpen(false);
+                                if (activeRestaurant && !n.read) {
+                                  markNotificationRead(activeRestaurant.id, n.id);
+                                }
+                                setFocusedOrderId(n.orderId);
+                                navigate(activeRole === 'delivery' || n.type.startsWith('delivery_') ? 'delivery' : 'orders');
+                              }}
+                              className={`w-full rounded-2xl p-2.5 text-left transition-colors ${
+                                n.read ? 'bg-white hover:bg-[#FAF9FE]' : 'bg-[#EAE7FD]/70 hover:bg-[#EAE7FD]'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <p className="text-xs font-bold text-[#1B1B2F]">{n.title}</p>
+                                <span className="shrink-0 text-[10px] text-[#5F627A] tabular-nums">
+                                  {formatTime(n.createdAtIso)}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-[11px] text-[#5F627A] line-clamp-2">{n.message}</p>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </>
                 )}
-              </button>
+              </div>
 
               <button
                 type="button"

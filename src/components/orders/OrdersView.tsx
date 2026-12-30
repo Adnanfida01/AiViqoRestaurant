@@ -1,21 +1,29 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Bike,
   CheckCircle2,
   ChefHat,
   Clock,
   Copy,
   CreditCard,
   Flame,
+  Image as ImageIcon,
   Loader2,
   MessageCircle,
   Search,
+  ShieldCheck,
   ShoppingBag,
   Truck,
   XCircle,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { buildOrderTrackingUrl } from '../../lib/appUrl';
-import { assignDeliveryStaff, updateOrderStatus } from '../../lib/restaurantService';
+import {
+  getOrderReceipt,
+  rejectOrderPayment,
+  updateOrderStatus,
+  verifyOrderPayment,
+} from '../../lib/restaurantService';
 import {
   buildWhatsAppLink,
   formatCurrency,
@@ -24,18 +32,22 @@ import {
   formatTime,
   getDeliveryStatusBadgeClass,
   getDeliveryStatusLabel,
+  getOrderDisplayLabel,
   getPaymentMethodLabel,
   getPaymentStatusBadgeClass,
   getPaymentStatusLabel,
   getStatusBadgeClass,
   getStatusLabel,
+  isManualOnlinePaymentMethod,
 } from '../../lib/utils';
 import {
   ALLOWED_ORDER_TRANSITIONS,
   type Order,
+  type OrderReceiptDoc,
   type OrderStatus,
   type PaymentMethod,
 } from '../../types/restaurant';
+import { AssignDriverModal } from '../delivery/AssignDriverModal';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { Modal } from '../ui/Modal';
 import { OrdersSkeleton } from '../ui/Skeleton';
@@ -103,6 +115,8 @@ export const OrdersView: React.FC = () => {
     profile,
     activeRole,
     dataLoading,
+    focusedOrderId,
+    setFocusedOrderId,
     toast,
   } = useApp();
 
@@ -111,14 +125,49 @@ export const OrdersView: React.FC = () => {
   const [selected, setSelected] = useState<Order | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [cancelTarget, setCancelTarget] = useState<Order | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+  const [assignModalOrder, setAssignModalOrder] = useState<Order | null>(null);
+  const [receiptDoc, setReceiptDoc] = useState<OrderReceiptDoc | null>(null);
+  const [receiptLoading, setReceiptLoading] = useState(false);
+  const [paymentRejectOpen, setPaymentRejectOpen] = useState(false);
+  const [paymentRejectReason, setPaymentRejectReason] = useState('');
 
   const currency = activeRestaurant?.currency || 'PKR';
   const canManagePayment = ['super_admin', 'owner', 'manager', 'cashier'].includes(activeRole);
   const canAssignDelivery = ['super_admin', 'owner', 'manager'].includes(activeRole);
-  const activeRiders = useMemo(
-    () => members.filter((m) => m.role === 'delivery' && m.status === 'active'),
-    [members]
-  );
+
+  // Focus specific order when navigated from header notification bell
+  useEffect(() => {
+    if (!focusedOrderId) return;
+    const match = orders.find((o) => o.id === focusedOrderId);
+    if (match) {
+      setSelected(match);
+      setFocusedOrderId(null);
+    }
+  }, [focusedOrderId, orders, setFocusedOrderId]);
+
+  // Load protected payment receipt on demand when owner/manager/cashier opens an order with a receipt
+  useEffect(() => {
+    let active = true;
+    setReceiptDoc(null);
+    setPaymentRejectOpen(false);
+    setPaymentRejectReason('');
+    if (!activeRestaurant || !selected || !canManagePayment || !selected.paymentReceiptUploaded) {
+      setReceiptLoading(false);
+      return;
+    }
+    setReceiptLoading(true);
+    getOrderReceipt(activeRestaurant.id, selected.id)
+      .then((res) => {
+        if (active) setReceiptDoc(res);
+      })
+      .finally(() => {
+        if (active) setReceiptLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeRestaurant, selected, canManagePayment]);
 
   const statusCounts = useMemo(() => {
     const counts: Record<string, number> = { all: orders.length };
@@ -148,7 +197,8 @@ export const OrdersView: React.FC = () => {
     order: Order,
     nextStatus: OrderStatus,
     markPaid = false,
-    paymentMethod?: PaymentMethod
+    paymentMethod?: PaymentMethod,
+    reason?: string
   ) => {
     if (!activeRestaurant || !firebaseUser) return;
     if (nextStatus !== order.status && !ALLOWED_ORDER_TRANSITIONS[order.status].includes(nextStatus)) {
@@ -164,6 +214,7 @@ export const OrdersView: React.FC = () => {
         nextStatus,
         paymentStatus: markPaid ? 'paid' : undefined,
         paymentMethod,
+        rejectedReason: reason,
         actorUid: firebaseUser.uid,
         actorName: profile?.displayName || firebaseUser.displayName || 'Staff',
         products,
@@ -176,10 +227,57 @@ export const OrdersView: React.FC = () => {
           : `Order ${order.orderNumber} updated to ${getStatusLabel(nextStatus)}.`,
         'success'
       );
-      if (nextStatus === 'cancelled') setCancelTarget(null);
+      if (nextStatus === 'cancelled') {
+        setCancelTarget(null);
+        setRejectReason('');
+      }
     } catch (err) {
       console.error(err);
       toast('Could not update order status. Please retry.', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleVerifyPayment = async (order: Order) => {
+    if (!activeRestaurant || !firebaseUser) return;
+    setBusyKey(`${order.id}_verify`);
+    try {
+      await verifyOrderPayment({
+        restaurantId: activeRestaurant.id,
+        order,
+        actorUid: firebaseUser.uid,
+        actorName: profile?.displayName || firebaseUser.displayName || 'Staff',
+        products,
+        ingredients,
+        earnPer100: activeRestaurant.loyaltyEarnPer100 ?? 5,
+      });
+      toast(`Payment verified and marked Paid for #${order.orderNumber}.`, 'success');
+    } catch (err) {
+      console.error(err);
+      toast('Could not verify payment right now.', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRejectPayment = async (order: Order) => {
+    if (!activeRestaurant || !firebaseUser) return;
+    setBusyKey(`${order.id}_payreject`);
+    try {
+      await rejectOrderPayment({
+        restaurantId: activeRestaurant.id,
+        order,
+        reason: paymentRejectReason,
+        actorUid: firebaseUser.uid,
+        actorName: profile?.displayName || firebaseUser.displayName || 'Staff',
+      });
+      toast(`Payment marked Rejected for #${order.orderNumber}.`, 'info');
+      setPaymentRejectOpen(false);
+      setPaymentRejectReason('');
+    } catch (err) {
+      console.error(err);
+      toast('Could not reject payment right now.', 'error');
     } finally {
       setBusyKey(null);
     }
@@ -312,10 +410,10 @@ export const OrdersView: React.FC = () => {
                           {o.orderNumber}
                         </span>
                         <span
-                          key={`${o.id}-${o.status}`}
+                          key={`${o.id}-${o.status}-${o.deliveryStatus || ''}`}
                           className={`animate-status-pop inline-flex items-center rounded-lg px-2 py-0.5 text-[11px] font-bold ${getStatusBadgeClass(o.status)}`}
                         >
-                          {getStatusLabel(o.status)}
+                          {getOrderDisplayLabel(o)}
                         </span>
                       </div>
                       <p className="mt-1 truncate text-xs font-medium text-[#5F627A]">
@@ -329,9 +427,9 @@ export const OrdersView: React.FC = () => {
                       <p className="font-mono text-sm font-extrabold text-[#1B1B2F] tabular-nums">
                         {formatCurrency(o.total, currency)}
                       </p>
-                      <p className="mt-0.5 text-[11px] font-medium capitalize text-[#5F627A]">
-                        {o.paymentStatus}
-                      </p>
+                      <span className={`mt-0.5 inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${getPaymentStatusBadgeClass(o.paymentStatus)}`}>
+                        {getPaymentStatusLabel(o.paymentStatus)}
+                      </span>
                     </div>
                   </div>
 
@@ -426,21 +524,17 @@ export const OrdersView: React.FC = () => {
                         </td>
                         <td className="px-4 py-3.5 whitespace-nowrap">
                           <span
-                            key={`${o.id}-${o.status}`}
+                            key={`${o.id}-${o.status}-${o.deliveryStatus || ''}`}
                             className={`animate-status-pop inline-flex items-center rounded-lg px-2.5 py-1 text-xs font-semibold ${getStatusBadgeClass(o.status)}`}
                           >
-                            {getStatusLabel(o.status)}
+                            {getOrderDisplayLabel(o)}
                           </span>
                         </td>
-                        <td className="px-4 py-3.5 text-xs capitalize text-[#5F627A] whitespace-nowrap">
-                          <span
-                            className={`font-semibold ${
-                              o.paymentStatus === 'paid' ? 'text-[#1F7A3E]' : 'text-[#9C6500]'
-                            }`}
-                          >
-                            {o.paymentStatus}
+                        <td className="px-4 py-3.5 text-xs text-[#5F627A] whitespace-nowrap">
+                          <span className={`inline-block rounded-md px-1.5 py-0.5 text-[10px] font-bold ${getPaymentStatusBadgeClass(o.paymentStatus)}`}>
+                            {getPaymentStatusLabel(o.paymentStatus)}
                           </span>
-                          {o.paymentMethod ? ` · ${o.paymentMethod}` : ''}
+                          {o.paymentMethod ? ` · ${getPaymentMethodLabel(o.paymentMethod)}` : ''}
                         </td>
                         <td className="px-4 py-3.5 text-xs text-[#5F627A] tabular-nums whitespace-nowrap">
                           {formatShortDate(o.orderedAt)} · {formatTime(o.orderedAt)}
@@ -520,51 +614,138 @@ export const OrdersView: React.FC = () => {
                 </p>
               </div>
               <span
-                key={`modal-${liveSelected.id}-${liveSelected.status}`}
+                key={`modal-${liveSelected.id}-${liveSelected.status}-${liveSelected.deliveryStatus || ''}`}
                 className={`animate-status-pop rounded-xl px-3 py-1.5 text-xs font-bold ${getStatusBadgeClass(liveSelected.status)}`}
               >
-                {getStatusLabel(liveSelected.status)}
+                {getOrderDisplayLabel(liveSelected)}
               </span>
             </div>
 
             {liveSelected.orderType === 'delivery' && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#EAE9F4] bg-[#FAF9FE] px-4 py-3 text-xs">
-                <div>
-                  <span className="text-[#5F627A]">Delivery Status: </span>
-                  <span className={`ml-1 rounded-md px-2 py-0.5 text-[10px] font-bold ${getDeliveryStatusBadgeClass(liveSelected.deliveryStatus)}`}>
-                    {getDeliveryStatusLabel(liveSelected.deliveryStatus)}
-                  </span>
-                  {liveSelected.deliveryStaffName && (
-                    <span className="ml-2 font-semibold text-[#1B1B2F]">Rider: {liveSelected.deliveryStaffName}</span>
-                  )}
+                <div className="space-y-0.5">
+                  <div>
+                    <span className="text-[#5F627A]">Delivery Status: </span>
+                    <span className={`ml-1 rounded-md px-2 py-0.5 text-[10px] font-bold ${getDeliveryStatusBadgeClass(liveSelected.deliveryStatus)}`}>
+                      {getDeliveryStatusLabel(liveSelected.deliveryStatus)}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-semibold text-[#1B1B2F]">
+                    {liveSelected.deliveryStaffName
+                      ? `Driver: ${liveSelected.deliveryStaffName}${liveSelected.deliveryStaffPhone ? ` · ${liveSelected.deliveryStaffPhone}` : ''}`
+                      : 'No driver assigned yet — order stays Awaiting Driver'}
+                  </p>
                 </div>
-                {canAssignDelivery && activeRiders.length > 0 && liveSelected.status !== 'completed' && liveSelected.status !== 'cancelled' && (
-                  <select
-                    value={liveSelected.deliveryStaffUid || ''}
-                    onChange={async (e) => {
-                      const rider = activeRiders.find((r) => r.uid === e.target.value);
-                      if (!rider || !firebaseUser) return;
-                      await assignDeliveryStaff({
-                        restaurantId: activeRestaurant.id,
-                        order: liveSelected,
-                        staffMember: rider,
-                        actorUid: firebaseUser.uid,
-                        actorName: profile?.displayName || firebaseUser.displayName || 'Manager',
-                      });
-                      toast(`Assigned to ${rider.displayName}.`, 'success');
-                    }}
-                    className="min-h-[34px] rounded-lg border border-[#EAE9F4] bg-white px-2.5 text-xs font-semibold"
+                {canAssignDelivery && liveSelected.status !== 'completed' && liveSelected.status !== 'cancelled' && (
+                  <button
+                    type="button"
+                    onClick={() => setAssignModalOrder(liveSelected)}
+                    className="btn-press inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[#7E75E6] px-3 text-xs font-bold text-white hover:bg-[#655BD6]"
                   >
-                    <option value="">Assign rider...</option>
-                    {activeRiders.map((r) => (
-                      <option key={r.uid} value={r.uid}>
-                        {r.displayName}
-                      </option>
-                    ))}
-                  </select>
+                    <Bike className="h-3.5 w-3.5" />
+                    {liveSelected.deliveryStaffUid ? 'Reassign Driver' : 'Assign Driver'}
+                  </button>
                 )}
               </div>
             )}
+
+            {/* Payment Receipt Verification Panel (manual online payments) */}
+            {canManagePayment &&
+              (isManualOnlinePaymentMethod(liveSelected.paymentMethod) || liveSelected.paymentReceiptUploaded) && (
+                <div className="rounded-2xl border border-[#DCD8FC] bg-[#F5F4FC] p-4 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="flex items-center gap-1.5 font-bold text-[#4E46C6]">
+                      <ShieldCheck className="h-4 w-4" /> Manual Online Payment Review
+                    </p>
+                    <span className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${getPaymentStatusBadgeClass(liveSelected.paymentStatus)}`}>
+                      {getPaymentStatusLabel(liveSelected.paymentStatus)}
+                    </span>
+                  </div>
+
+                  {liveSelected.paymentReference && (
+                    <p className="text-[#5F627A]">
+                      Transaction Ref: <span className="font-mono font-bold text-[#1B1B2F]">{liveSelected.paymentReference}</span>
+                    </p>
+                  )}
+
+                  {liveSelected.paymentVerifiedByName && (
+                    <p className="text-[11px] text-[#5F627A]">
+                      Reviewed by <strong className="text-[#1B1B2F]">{liveSelected.paymentVerifiedByName}</strong>
+                      {liveSelected.paymentVerifiedAt ? ` · ${formatShortDate(liveSelected.paymentVerifiedAt)} ${formatTime(liveSelected.paymentVerifiedAt)}` : ''}
+                    </p>
+                  )}
+
+                  {liveSelected.paymentRejectReason && (
+                    <p className="rounded-xl bg-[#FDECEC] px-3 py-2 text-[11px] font-semibold text-[#B42318]">
+                      Rejection reason: {liveSelected.paymentRejectReason}
+                    </p>
+                  )}
+
+                  {receiptLoading ? (
+                    <div className="flex items-center gap-2 text-[#5F627A]">
+                      <Loader2 className="h-4 w-4 animate-spin" /> Loading uploaded receipt...
+                    </div>
+                  ) : receiptDoc ? (
+                    <div className="space-y-1.5">
+                      <p className="flex items-center gap-1 text-[11px] font-semibold text-[#1B1B2F]">
+                        <ImageIcon className="h-3.5 w-3.5" /> Customer Payment Screenshot
+                      </p>
+                      <img
+                        src={receiptDoc.dataUrl}
+                        alt={`Receipt for #${liveSelected.orderNumber}`}
+                        className="max-h-72 w-full rounded-xl border border-[#EAE9F4] bg-white object-contain"
+                      />
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[#5F627A]">
+                      No receipt screenshot attached by customer.
+                    </p>
+                  )}
+
+                  {liveSelected.paymentStatus !== 'paid' && liveSelected.status !== 'cancelled' && (
+                    <div className="space-y-2 pt-1">
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={Boolean(busyKey)}
+                          onClick={() => handleVerifyPayment(liveSelected)}
+                          className="btn-press inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#1F7A3E] px-3 text-xs font-bold text-white hover:bg-[#166534] disabled:opacity-50"
+                        >
+                          {busyKey === `${liveSelected.id}_verify` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                          Verify Payment (Mark Paid)
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyKey)}
+                          onClick={() => setPaymentRejectOpen((v) => !v)}
+                          className="btn-press inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-[#F5C6C6] bg-white px-3 text-xs font-bold text-[#B42318] hover:bg-[#FDECEC]"
+                        >
+                          <XCircle className="h-3.5 w-3.5" /> Reject Payment
+                        </button>
+                      </div>
+                      {paymentRejectOpen && (
+                        <div className="flex flex-col gap-2 sm:flex-row">
+                          <input
+                            type="text"
+                            value={paymentRejectReason}
+                            onChange={(e) => setPaymentRejectReason(e.target.value)}
+                            placeholder="Reason (e.g. amount mismatch / unreadable receipt)"
+                            className="min-h-[36px] flex-1 rounded-xl border border-[#F5C6C6] bg-white px-3 text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={Boolean(busyKey)}
+                            onClick={() => handleRejectPayment(liveSelected)}
+                            className="min-h-[36px] rounded-xl bg-[#B42318] px-3 text-xs font-bold text-white"
+                          >
+                            Confirm Reject
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
             {/* Line Items */}
             <div className="divide-y divide-[#F2F1FA] rounded-2xl border border-[#EAE9F4] px-4">
@@ -695,6 +876,7 @@ export const OrdersView: React.FC = () => {
 
                   {canManagePayment &&
                     liveSelected.paymentStatus !== 'paid' &&
+                    !isManualOnlinePaymentMethod(liveSelected.paymentMethod) &&
                     liveSelected.status !== 'cancelled' && (
                       <button
                         type="button"
@@ -799,24 +981,69 @@ export const OrdersView: React.FC = () => {
         )}
       </Modal>
 
-      {/* Cancel Order Confirmation Dialog */}
+      {/* Cancel / Reject Order Confirmation Dialog */}
       <ConfirmDialog
         open={Boolean(cancelTarget)}
-        onClose={() => setCancelTarget(null)}
-        onConfirm={() => {
-          if (cancelTarget) transition(cancelTarget, 'cancelled');
+        onClose={() => {
+          setCancelTarget(null);
+          setRejectReason('');
         }}
-        title={`Cancel order ${cancelTarget?.orderNumber || ''}?`}
+        onConfirm={() => {
+          if (cancelTarget) transition(cancelTarget, 'cancelled', false, undefined, rejectReason.trim() || undefined);
+        }}
+        title={`${cancelTarget?.status === 'pending' ? 'Reject' : 'Cancel'} order ${cancelTarget?.orderNumber || ''}?`}
         description={
           cancelTarget?.inventoryDeducted
             ? 'This action cannot be undone. Because inventory was already deducted for this order, cancelling it will create an automatic stock reversal in your ledger.'
-            : 'This action cannot be undone. The customer and kitchen will see this order marked as cancelled immediately.'
+            : 'This action cannot be undone. The customer and kitchen will see this update immediately.'
         }
-        confirmLabel="Yes, Cancel Order"
+        confirmLabel={cancelTarget?.status === 'pending' ? 'Yes, Reject Order' : 'Yes, Cancel Order'}
         cancelLabel="Keep Order"
         tone="danger"
         busy={Boolean(cancelTarget && busyKey === `${cancelTarget.id}_cancelled`)}
-      />
+      >
+        <div className="space-y-1.5">
+          <label className="block text-xs font-semibold text-[#5F627A]">
+            Reason for customer (optional)
+          </label>
+          <input
+            type="text"
+            value={rejectReason}
+            onChange={(e) => setRejectReason(e.target.value)}
+            maxLength={240}
+            placeholder={
+              cancelTarget?.status === 'pending'
+                ? 'e.g. Outside delivery zone or item sold out'
+                : 'e.g. Customer requested cancellation'
+            }
+            className="min-h-[40px] w-full rounded-xl border border-[#EAE9F4] bg-white px-3 text-xs text-[#1B1B2F] placeholder:text-[#8A8DA4] focus:border-[#7E75E6] focus:outline-none"
+          />
+        </div>
+      </ConfirmDialog>
+
+      {activeRestaurant && firebaseUser && (
+        <AssignDriverModal
+          open={Boolean(assignModalOrder)}
+          onClose={() => setAssignModalOrder(null)}
+          order={assignModalOrder}
+          restaurantId={activeRestaurant.id}
+          restaurantName={activeRestaurant.name}
+          currency={currency}
+          members={members}
+          orders={orders}
+          actorUid={firebaseUser.uid}
+          actorName={profile?.displayName || firebaseUser.displayName || 'Manager'}
+          onAssigned={(driverName, isReassign) => {
+            toast(
+              isReassign
+                ? `Reassigned to ${driverName}. Both drivers were notified.`
+                : `Assigned to ${driverName}. Driver notified in-app.`,
+              'success'
+            );
+          }}
+          onError={(msg) => toast(msg, 'error')}
+        />
+      )}
     </div>
   );
 };

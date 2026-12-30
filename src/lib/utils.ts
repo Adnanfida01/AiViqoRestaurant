@@ -1,12 +1,14 @@
 import type {
   DeliverySettings,
   DeliveryStatus,
+  DriverAvailability,
   MenuProduct,
   Order,
   OrderStatus,
   OrderType,
   PaymentMethod,
   PaymentStatus,
+  RestaurantMember,
   UserRole,
 } from '../types/restaurant';
 
@@ -129,23 +131,127 @@ export function getDeliveryStatusBadgeClass(status?: DeliveryStatus): string {
   }
 }
 
+export function getOrderDisplayLabel(order: Pick<Order, 'status' | 'orderType' | 'deliveryStatus' | 'deliveryStaffUid' | 'rejectedReason'>): string {
+  if (order.status === 'cancelled') {
+    return order.rejectedReason ? 'Rejected' : 'Cancelled';
+  }
+  if (order.status === 'completed') {
+    return order.orderType === 'delivery' ? 'Delivered' : 'Completed';
+  }
+  if (order.orderType === 'delivery') {
+    if (order.deliveryStatus === 'out_for_delivery' || order.status === 'out_for_delivery') {
+      return 'Out for Delivery';
+    }
+    if (order.deliveryStatus === 'picked_up') return 'Picked Up';
+    if (order.deliveryStatus === 'failed_delivery') return 'Failed Delivery';
+    if (order.status === 'ready') {
+      return order.deliveryStaffUid ? 'Driver Assigned' : 'Ready for Pickup';
+    }
+    if (order.status === 'preparing') return 'Preparing';
+    if (order.status === 'confirmed') {
+      return order.deliveryStaffUid ? 'Driver Assigned' : 'Awaiting Driver';
+    }
+    return 'New';
+  }
+  if (order.status === 'pending') return 'New';
+  if (order.status === 'confirmed') return 'Accepted';
+  if (order.status === 'preparing') return 'Preparing';
+  if (order.status === 'ready') return 'Ready for Pickup';
+  return getStatusLabel(order.status);
+}
+
+export function isActiveDeliveryOrder(order: Order): boolean {
+  return (
+    order.orderType === 'delivery' &&
+    order.status !== 'completed' &&
+    order.status !== 'cancelled' &&
+    order.deliveryStatus !== 'delivered' &&
+    order.deliveryStatus !== 'cancelled' &&
+    order.deliveryStatus !== 'failed_delivery'
+  );
+}
+
+export function computeDriverAvailability(
+  member: Pick<RestaurantMember, 'uid' | 'status' | 'availabilityStatus'>,
+  orders: Order[]
+): { status: DriverAvailability; activeCount: number; completedCount: number } {
+  const activeCount = orders.filter(
+    (o) => isActiveDeliveryOrder(o) && o.deliveryStaffUid === member.uid
+  ).length;
+  const completedCount = orders.filter(
+    (o) =>
+      o.orderType === 'delivery' &&
+      o.deliveryStaffUid === member.uid &&
+      (o.status === 'completed' || o.deliveryStatus === 'delivered')
+  ).length;
+
+  if (member.status !== 'active' || member.availabilityStatus === 'offline') {
+    return { status: 'offline', activeCount, completedCount };
+  }
+  if (activeCount > 0 || member.availabilityStatus === 'busy') {
+    return { status: 'busy', activeCount, completedCount };
+  }
+  return { status: 'available', activeCount, completedCount };
+}
+
+export function getDriverAvailabilityLabel(status: DriverAvailability, isInactive = false): string {
+  if (isInactive) return 'Inactive';
+  switch (status) {
+    case 'available':
+      return 'Available';
+    case 'busy':
+      return 'Busy';
+    case 'offline':
+    default:
+      return 'Offline';
+  }
+}
+
+export function getDriverAvailabilityBadgeClass(status: DriverAvailability, isInactive = false): string {
+  if (isInactive) return 'bg-slate-100 text-slate-600';
+  switch (status) {
+    case 'available':
+      return 'bg-[#E9F7EC] text-[#166534]';
+    case 'busy':
+      return 'bg-[#FEF7E0] text-[#9C6500]';
+    case 'offline':
+    default:
+      return 'bg-[#F2F1FA] text-[#5F627A]';
+  }
+}
+
 export function getPaymentMethodLabel(method?: PaymentMethod): string {
   if (!method) return 'Not Selected';
   const map: Record<PaymentMethod, string> = {
-    cash: 'Cash',
+    cash: 'Cash on Delivery',
     card: 'Debit / Credit Card',
     online: 'Online Payment',
-    easypaisa: 'EasyPaisa',
+    easypaisa: 'Easypaisa',
     jazzcash: 'JazzCash',
     bank: 'Bank Transfer',
+    qr: 'QR Code Payment',
   };
   return map[method] ?? method;
 }
 
+export function isManualOnlinePaymentMethod(method?: PaymentMethod): boolean {
+  return (
+    method === 'easypaisa' ||
+    method === 'jazzcash' ||
+    method === 'bank' ||
+    method === 'qr' ||
+    method === 'online'
+  );
+}
+
 export function getPaymentStatusLabel(status: PaymentStatus): string {
   const map: Record<PaymentStatus, string> = {
-    unpaid: 'Pending / Unpaid',
+    unpaid: 'Unpaid',
+    pending_payment: 'Pending Payment',
+    payment_submitted: 'Payment Submitted',
+    awaiting_verification: 'Awaiting Verification',
     paid: 'Paid',
+    rejected: 'Rejected',
     failed: 'Failed',
     refunded: 'Refunded',
   };
@@ -156,14 +262,38 @@ export function getPaymentStatusBadgeClass(status: PaymentStatus): string {
   switch (status) {
     case 'paid':
       return 'bg-[#E9F7EC] text-[#166534]';
+    case 'awaiting_verification':
+    case 'payment_submitted':
+      return 'bg-[#E0F2FE] text-[#0369A1]';
+    case 'rejected':
     case 'failed':
       return 'bg-[#FDECEC] text-[#B42318]';
     case 'refunded':
       return 'bg-[#EAE7FD] text-[#4E46C6]';
+    case 'pending_payment':
     case 'unpaid':
     default:
       return 'bg-[#FEF7E0] text-[#9C6500]';
   }
+}
+
+export function getOrderAmountDueLabel(order: Pick<Order, 'paymentMethod' | 'paymentStatus' | 'total'>, currency = 'PKR'): {
+  label: string;
+  tone: 'collect' | 'paid' | 'pending';
+} {
+  if (order.paymentStatus === 'paid') {
+    return { label: 'Paid Online — Do Not Collect', tone: 'paid' };
+  }
+  if (order.paymentMethod === 'cash' || !order.paymentMethod) {
+    return { label: `Collect Cash: ${formatCurrency(order.total, currency)}`, tone: 'collect' };
+  }
+  if (order.paymentMethod === 'card') {
+    return { label: `Collect by Card POS: ${formatCurrency(order.total, currency)}`, tone: 'collect' };
+  }
+  if (order.paymentStatus === 'rejected') {
+    return { label: `Payment Rejected — Collect ${formatCurrency(order.total, currency)} or Confirm`, tone: 'collect' };
+  }
+  return { label: `Awaiting Verification — Do Not Collect Cash`, tone: 'pending' };
 }
 
 export function getRoleLabel(role: UserRole): string {

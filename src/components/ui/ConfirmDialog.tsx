@@ -12,6 +12,7 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   tone?: 'danger' | 'primary';
   busy?: boolean;
+  children?: React.ReactNode;
 }
 
 export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
@@ -24,6 +25,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   cancelLabel = 'Keep It',
   tone = 'danger',
   busy = false,
+  children,
 }) => {
   return (
     <Modal open={open} onClose={busy ? () => {} : onClose} title={title} maxWidthClass="max-w-md">
@@ -36,6 +38,8 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
           <p className="text-sm leading-relaxed">{description}</p>
         </div>
+
+        {children}
 
         <div className="flex flex-col-reverse gap-2.5 sm:flex-row sm:justify-end">
           <button

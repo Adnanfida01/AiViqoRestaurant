@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
@@ -26,6 +26,7 @@ import { auth, db, googleProvider, handleFirestoreError, OperationType } from '.
 import { DEMO_RESTAURANT_ID, seedOliveKitchenDemo } from '../lib/demoSeed';
 import { createNewRestaurantTenant } from '../lib/restaurantService';
 import type {
+  AppNotification,
   AuditLog,
   Customer,
   DiningTable,
@@ -77,6 +78,11 @@ interface AppContextValue {
   members: RestaurantMember[];
   invitations: StaffInvitation[];
   auditLogs: AuditLog[];
+  notifications: AppNotification[];
+  focusedOrderId: string | null;
+  setFocusedOrderId: (id: string | null) => void;
+  notificationPermission: NotificationPermission | 'unsupported';
+  requestNotificationPermission: () => Promise<NotificationPermission | 'unsupported'>;
   dataLoading: boolean;
   seeding: boolean;
 
@@ -149,6 +155,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [members, setMembers] = useState<RestaurantMember[]>([]);
   const [invitations, setInvitations] = useState<StaffInvitation[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [focusedOrderId, setFocusedOrderId] = useState<string | null>(null);
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  );
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const notifBootstrappedRef = useRef<boolean>(false);
   const [memberRoleOverride, setMemberRoleOverride] = useState<UserRole | null>(null);
   const [dataLoading, setDataLoading] = useState(false);
   const [seeding, setSeeding] = useState(false);
@@ -164,6 +177,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const requestNotificationPermission = useCallback(async (): Promise<NotificationPermission | 'unsupported'> => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setNotificationPermission('unsupported');
+      return 'unsupported';
+    }
+    try {
+      const result = await Notification.requestPermission();
+      setNotificationPermission(result);
+      return result;
+    } catch {
+      return Notification.permission;
+    }
   }, []);
 
   const isSuperAdmin =
@@ -439,6 +466,64 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else {
         setInvitations([]);
       }
+
+      // Real-time notifications (managers see all restaurant notifications; riders/staff see strictly their own)
+      notifBootstrappedRef.current = false;
+      seenNotifIdsRef.current = new Set();
+      const notifQuery =
+        resolvedRole === 'super_admin' || resolvedRole === 'owner' || resolvedRole === 'manager'
+          ? query(collection(db, `restaurants/${rid}/notifications`), where('restaurantId', '==', rid), limit(60))
+          : query(
+              collection(db, `restaurants/${rid}/notifications`),
+              where('restaurantId', '==', rid),
+              where('recipientUid', '==', firebaseUser.uid),
+              limit(60)
+            );
+      unsubs.push(
+        onSnapshot(
+          notifQuery,
+          (snap) => {
+            const list = snap.docs
+              .map((d) => d.data() as AppNotification)
+              .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
+            setNotifications(list);
+
+            // Trigger in-app toast & optional browser notification only for brand-new unread notifications after initial load
+            if (!notifBootstrappedRef.current) {
+              list.forEach((n) => seenNotifIdsRef.current.add(n.id));
+              notifBootstrappedRef.current = true;
+              return;
+            }
+            for (const n of list) {
+              if (seenNotifIdsRef.current.has(n.id)) continue;
+              seenNotifIdsRef.current.add(n.id);
+              if (!n.read && n.recipientUid === firebaseUser.uid) {
+                toast(`${n.title}: #${n.orderNumber}`, 'info');
+                if (
+                  typeof window !== 'undefined' &&
+                  'Notification' in window &&
+                  Notification.permission === 'granted'
+                ) {
+                  try {
+                    const browserNotif = new Notification(n.title, {
+                      body: n.message,
+                      tag: n.id,
+                    });
+                    browserNotif.onclick = () => {
+                      window.focus();
+                      setFocusedOrderId(n.orderId);
+                      browserNotif.close();
+                    };
+                  } catch {
+                    // ignore environments restricting Notification constructor
+                  }
+                }
+              }
+            }
+          },
+          (err) => console.warn(`Listener skipped on restaurants/${rid}/notifications:`, err.message)
+        )
+      );
     };
 
     setupListeners();
@@ -447,7 +532,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       cancelled = true;
       unsubs.forEach((u) => u());
     };
-  }, [authReady, firebaseUser, activeRestaurantId, isSuperAdmin, profile?.role]);
+  }, [authReady, firebaseUser, activeRestaurantId, isSuperAdmin, profile?.role, toast]);
 
   const signInEmail = useCallback(async (email: string, password: string) => {
     await signInWithEmailAndPassword(auth, email.trim(), password);
@@ -602,6 +687,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         members,
         invitations,
         auditLogs,
+        notifications,
+        focusedOrderId,
+        setFocusedOrderId,
+        notificationPermission,
+        requestNotificationPermission,
         dataLoading,
         seeding,
         signInEmail,
