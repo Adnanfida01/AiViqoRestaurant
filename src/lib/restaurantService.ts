@@ -861,7 +861,8 @@ export async function createStaffInvitation(params: {
   expiresInDays?: number;
 }): Promise<StaffInvitation> {
   const token = generateTrackingToken();
-  const expires = new Date(Date.now() + (params.expiresInDays ?? 7) * 24 * 60 * 60 * 1000).toISOString();
+  const expiresAtMs = Date.now() + (params.expiresInDays ?? 7) * 24 * 60 * 60 * 1000;
+  const expires = new Date(expiresAtMs).toISOString();
   const payload: Record<string, unknown> = {
     token,
     restaurantId: params.restaurantId,
@@ -871,6 +872,7 @@ export async function createStaffInvitation(params: {
     role: params.role,
     status: 'pending',
     expiresAt: expires,
+    expiresAtMs,
     invitedByUid: params.invitedByUid,
     invitedByName: params.invitedByName.slice(0, 120),
     createdAt: serverTimestamp(),
@@ -912,11 +914,13 @@ export async function revokeStaffInvitation(token: string, restaurantId: string,
 }
 
 export async function resendStaffInvitation(token: string, restaurantId: string, actorUid: string, actorName: string) {
-  const nextExpiry = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const nextExpiryMs = Date.now() + 7 * 24 * 60 * 60 * 1000;
+  const nextExpiry = new Date(nextExpiryMs).toISOString();
   try {
     await updateDoc(doc(db, 'staff_invitations', token), {
       status: 'pending',
       expiresAt: nextExpiry,
+      expiresAtMs: nextExpiryMs,
       updatedAt: serverTimestamp(),
     });
     await logAudit(restaurantId, actorUid, actorName, 'invite_renewed', 'invitation', `Renewed invite ${token.slice(0, 8)} for 7 days`, token.slice(0, 12));
@@ -940,25 +944,53 @@ export async function acceptStaffInvitation(params: {
   userUid: string;
   userEmail: string;
   userDisplayName: string;
-}): Promise<void> {
-  const { invite, userUid, userEmail, userDisplayName } = params;
-  if (invite.status !== 'pending') {
-    throw new Error(`This invitation is already ${invite.status}.`);
+}): Promise<StaffInvitation> {
+  const { userUid, userEmail, userDisplayName } = params;
+  const cleanEmail = userEmail.trim().toLowerCase();
+
+  // Always re-read live invitation state right before accepting to prevent stale/double accepts
+  const inviteRef = doc(db, 'staff_invitations', params.invite.token);
+  const liveSnap = await getDoc(inviteRef);
+  if (!liveSnap.exists()) {
+    throw new Error('This invitation link is invalid or has been deleted.');
   }
-  if (new Date(invite.expiresAt).getTime() < Date.now()) {
+  const invite = liveSnap.data() as StaffInvitation;
+
+  if (invite.status === 'accepted') {
+    throw new Error('This invitation has already been accepted and cannot be reused.');
+  }
+  if (invite.status === 'revoked') {
+    throw new Error('This invitation has been revoked by the restaurant administrator.');
+  }
+  if (invite.status !== 'pending') {
+    throw new Error(`This invitation is currently ${invite.status} and cannot be accepted.`);
+  }
+  const expiryTime = invite.expiresAtMs ?? new Date(invite.expiresAt).getTime();
+  if (expiryTime < Date.now()) {
     throw new Error('This invitation link has expired. Ask your restaurant manager to renew it.');
   }
-  if (userEmail.trim().toLowerCase() !== invite.invitedEmail.trim().toLowerCase()) {
+  if (!cleanEmail || cleanEmail !== invite.invitedEmail.trim().toLowerCase()) {
     throw new Error(
       `This invitation is bound to ${invite.invitedEmail}. Please sign in with that exact email account.`
     );
   }
 
+  // Prevent duplicate active membership overwrite
+  const memberRef = doc(db, 'restaurants', invite.restaurantId, 'members', userUid);
+  const existingMemberSnap = await getDoc(memberRef);
+  if (existingMemberSnap.exists()) {
+    throw new Error(`Your account is already a member of ${invite.restaurantName}.`);
+  }
+
+  const userRef = doc(db, 'users', userUid);
+  const userSnap = await getDoc(userRef);
+
   const nowIso = new Date().toISOString();
+  const resolvedName = (userDisplayName || invite.displayName || cleanEmail.split('@')[0]).trim().slice(0, 120);
   const memberPayload: Record<string, unknown> = {
     uid: userUid,
-    email: userEmail.trim().toLowerCase(),
-    displayName: (userDisplayName || invite.displayName).trim().slice(0, 120),
+    email: cleanEmail,
+    displayName: resolvedName,
     role: invite.role,
     status: 'active',
     restaurantId: invite.restaurantId,
@@ -974,18 +1006,32 @@ export async function acceptStaffInvitation(params: {
 
   try {
     const batch = writeBatch(db);
-    batch.update(doc(db, 'staff_invitations', invite.token), {
+    batch.update(inviteRef, {
       status: 'accepted',
       acceptedByUid: userUid,
       acceptedAt: nowIso,
       updatedAt: serverTimestamp(),
     });
-    batch.set(doc(db, 'restaurants', invite.restaurantId, 'members', userUid), memberPayload);
-    batch.update(doc(db, 'users', userUid), {
-      restaurantId: invite.restaurantId,
-      updatedAt: serverTimestamp(),
-    });
+    batch.set(memberRef, memberPayload);
+    if (userSnap.exists()) {
+      batch.update(userRef, {
+        restaurantId: invite.restaurantId,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(userRef, {
+        uid: userUid,
+        email: cleanEmail,
+        displayName: resolvedName,
+        role: 'cashier',
+        status: 'active',
+        restaurantId: invite.restaurantId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
     await batch.commit();
+    return { ...invite, status: 'accepted', acceptedByUid: userUid, acceptedAt: nowIso };
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `staff_invitations/${invite.token}`);
   }

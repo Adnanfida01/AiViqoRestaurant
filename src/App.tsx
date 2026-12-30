@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { AppProvider, useApp } from './context/AppContext';
+import { InviteAcceptancePage } from './components/auth/InviteAcceptancePage';
 import { SignInScreen } from './components/auth/SignInScreen';
 import { DashboardView } from './components/dashboard/DashboardView';
 import { PosView } from './components/pos/PosView';
@@ -37,10 +38,9 @@ import { KitchenView } from './components/kitchen/KitchenView';
 import { PublicMenuPage } from './components/qr/PublicMenuPage';
 import { BrandSplash } from './components/ui/BrandSplash';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
-import { Modal } from './components/ui/Modal';
 import { SectionFallback } from './components/ui/Skeleton';
+import { extractInviteTokenFromLocation, getDefaultSectionForRole } from './lib/appUrl';
 import { DEMO_RESTAURANT_SLUG } from './lib/demoSeed';
-import { acceptStaffInvitation, getStaffInvitationByToken } from './lib/restaurantService';
 import { getRoleLabel } from './lib/utils';
 import type { AppSection, StaffInvitation, UserRole } from './types/restaurant';
 
@@ -202,31 +202,21 @@ const MainShell: React.FC = () => {
   const [checkingVerify, setCheckingVerify] = useState(false);
   const [verifyBannerDismissed, setVerifyBannerDismissed] = useState(false);
 
-  // Staff Invitation URL (?invite=<token>) handling
-  const [pendingInviteToken, setPendingInviteToken] = useState<string | null>(() => {
-    const sp = new URLSearchParams(window.location.search);
-    return sp.get('invite') || null;
-  });
-  const [pendingInvite, setPendingInvite] = useState<StaffInvitation | null>(null);
-  const [acceptingInvite, setAcceptingInvite] = useState(false);
+  // Staff Invitation URL (/invite/<token> or legacy /?invite=<token>) handling
+  const [pendingInviteToken, setPendingInviteToken] = useState<string | null>(() =>
+    extractInviteTokenFromLocation()
+  );
 
   useEffect(() => {
-    if (!pendingInviteToken) {
-      setPendingInvite(null);
-      return;
-    }
-    let active = true;
-    getStaffInvitationByToken(pendingInviteToken).then((inv) => {
-      if (active) setPendingInvite(inv);
-    });
-    return () => {
-      active = false;
+    const onPopInvite = () => {
+      setPendingInviteToken(extractInviteTokenFromLocation());
     };
-  }, [pendingInviteToken]);
+    window.addEventListener('popstate', onPopInvite);
+    return () => window.removeEventListener('popstate', onPopInvite);
+  }, []);
 
-  const clearInviteParam = () => {
+  const clearInviteRoute = () => {
     setPendingInviteToken(null);
-    setPendingInvite(null);
     try {
       const sp = new URLSearchParams(window.location.search);
       sp.delete('invite');
@@ -237,26 +227,18 @@ const MainShell: React.FC = () => {
     }
   };
 
-  const handleAcceptInvite = async () => {
-    if (!pendingInvite || !firebaseUser) return;
-    setAcceptingInvite(true);
-    try {
-      await acceptStaffInvitation({
-        invite: pendingInvite,
-        userUid: firebaseUser.uid,
-        userEmail: firebaseUser.email || '',
-        userDisplayName: profile?.displayName || firebaseUser.displayName || pendingInvite.displayName,
-      });
-      await refreshRestaurants();
-      setActiveRestaurantId(pendingInvite.restaurantId);
-      if (pendingInvite.role === 'delivery') setSection('delivery');
-      toast(`Welcome to ${pendingInvite.restaurantName}!`, 'success');
-      clearInviteParam();
-    } catch (err) {
-      toast(err instanceof Error ? err.message : 'Could not accept invitation.', 'error');
-    } finally {
-      setAcceptingInvite(false);
-    }
+  const handleInviteAccepted = async (invite: StaffInvitation) => {
+    await refreshRestaurants();
+    setActiveRestaurantId(invite.restaurantId);
+    setSection(getDefaultSectionForRole(invite.role));
+    toast(`Welcome to ${invite.restaurantName}! Your ${getRoleLabel(invite.role)} access is active.`, 'success');
+    clearInviteRoute();
+  };
+
+  const handleInviteGoToApp = (restaurantId?: string, role?: string) => {
+    if (restaurantId) setActiveRestaurantId(restaurantId);
+    if (role) setSection(getDefaultSectionForRole(role));
+    clearInviteRoute();
   };
 
   // Session-once branded splash screen (never replays on dashboard refresh or internal nav)
@@ -415,6 +397,22 @@ const MainShell: React.FC = () => {
 
   if (!authReady) {
     return <BrandSplash label="Preparing your workspace" />;
+  }
+
+  // Dedicated Staff Invitation Route (/invite/<token> or /?invite=<token>)
+  // Rendered before SignInScreen & onboarding so new and existing users land directly here.
+  if (pendingInviteToken) {
+    return (
+      <>
+        <InviteAcceptancePage
+          token={pendingInviteToken}
+          onAccepted={handleInviteAccepted}
+          onGoToApp={handleInviteGoToApp}
+          onExit={clearInviteRoute}
+        />
+        <ToastShelf />
+      </>
+    );
   }
 
   if (!firebaseUser) {
@@ -993,56 +991,6 @@ const MainShell: React.FC = () => {
           </div>
         );
       })()}
-
-      <Modal
-        open={Boolean(pendingInviteToken && pendingInvite && firebaseUser)}
-        onClose={clearInviteParam}
-        title="Team Invitation"
-        subtitle={`Join ${pendingInvite?.restaurantName || 'restaurant'}`}
-      >
-        {pendingInvite && (
-          <div className="space-y-4">
-            <div className="rounded-2xl bg-[#F5F4FC] p-4 text-xs space-y-1.5">
-              <p className="text-[#5F627A]">
-                You&apos;ve been invited to join <strong className="text-[#1B1B2F]">{pendingInvite.restaurantName}</strong> as{' '}
-                <strong className="text-[#4E46C6]">{getRoleLabel(pendingInvite.role)}</strong>.
-              </p>
-              <p className="text-[#5F627A]">
-                Bound to email: <span className="font-mono font-bold text-[#1B1B2F]">{pendingInvite.invitedEmail}</span>
-              </p>
-              <p className="text-[#5F627A]">
-                Signed in as: <span className="font-mono font-bold text-[#1B1B2F]">{firebaseUser.email}</span>
-              </p>
-            </div>
-            {firebaseUser.email?.toLowerCase() !== pendingInvite.invitedEmail.toLowerCase() && (
-              <p className="rounded-xl bg-[#FDECEC] px-3 py-2 text-xs font-semibold text-[#B42318]">
-                Please sign out and sign in with {pendingInvite.invitedEmail} to accept this invitation.
-              </p>
-            )}
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={
-                  acceptingInvite ||
-                  pendingInvite.status !== 'pending' ||
-                  firebaseUser.email?.toLowerCase() !== pendingInvite.invitedEmail.toLowerCase()
-                }
-                onClick={handleAcceptInvite}
-                className="btn-press min-h-[44px] flex-1 rounded-2xl bg-[#7E75E6] text-xs font-bold text-white disabled:opacity-50"
-              >
-                {acceptingInvite ? 'Joining Team...' : 'Accept Invitation'}
-              </button>
-              <button
-                type="button"
-                onClick={clearInviteParam}
-                className="min-h-[44px] rounded-2xl border border-[#EAE8F5] px-4 text-xs font-bold text-[#5F627A]"
-              >
-                Decline
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
 
       <ToastShelf />
       {showSplash && <BrandSplash fading={splashFading} label="Welcome to AiViQo" />}

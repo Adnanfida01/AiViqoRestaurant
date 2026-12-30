@@ -445,7 +445,7 @@ service cloud.firestore {
         ])
         && d.keys().hasOnly([
           'token', 'restaurantId', 'restaurantName', 'invitedEmail', 'displayName',
-          'role', 'permissions', 'status', 'expiresAt', 'invitedByUid', 'invitedByName',
+          'role', 'permissions', 'status', 'expiresAt', 'expiresAtMs', 'invitedByUid', 'invitedByName',
           'acceptedByUid', 'acceptedAt', 'phone', 'vehicleType', 'vehicleRegNo', 'deliveryZones',
           'createdAt', 'updatedAt'
         ])
@@ -458,6 +458,7 @@ service cloud.firestore {
         && (!('permissions' in d) || (d.permissions is list && d.permissions.size() <= 20))
         && d.status in ['pending', 'accepted', 'revoked', 'expired']
         && strOk(d.expiresAt, 60)
+        && (!('expiresAtMs' in d) || ((d.expiresAtMs is int || d.expiresAtMs is float) && d.expiresAtMs >= 0 && d.expiresAtMs <= 9999999999999))
         && isValidId(d.invitedByUid)
         && strOk(d.invitedByName, 120)
         && optStrOk(d, 'acceptedByUid', 128)
@@ -575,12 +576,13 @@ service cloud.firestore {
           (
             isOwnerOrManager(existing().restaurantId) &&
             incoming().role in ['manager', 'cashier', 'kitchen', 'waiter', 'inventory_manager', 'delivery'] &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'expiresAt', 'role', 'permissions', 'displayName', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'expiresAt', 'expiresAtMs', 'role', 'permissions', 'displayName', 'updatedAt'])
           ) ||
           (
             request.auth.token.email != null &&
             request.auth.token.email.lower() == existing().invitedEmail &&
             existing().status == 'pending' &&
+            (!('expiresAtMs' in existing()) || request.time.toMillis() < existing().expiresAtMs) &&
             incoming().status == 'accepted' &&
             incoming().acceptedByUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'acceptedAt', 'updatedAt'])
@@ -648,6 +650,7 @@ service cloud.firestore {
               get(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.invitedEmail == request.auth.token.email.lower() &&
               get(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.role == incoming().role &&
               get(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.status == 'pending' &&
+              (!('expiresAtMs' in get(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data) || request.time.toMillis() < get(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.expiresAtMs) &&
               getAfter(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.status == 'accepted' &&
               getAfter(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.acceptedByUid == request.auth.uid
             )

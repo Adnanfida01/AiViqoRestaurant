@@ -3,6 +3,7 @@ import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { QRCodeSVG } from 'qrcode.react';
 import { Copy, ExternalLink, Plus, RefreshCw } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { buildPublicMenuUrl } from '../../lib/appUrl';
 import { db } from '../../lib/firebase';
 import { syncPublicMenu } from '../../lib/restaurantService';
 import { makeId } from '../../lib/utils';
@@ -23,9 +24,7 @@ export const QrManagerView: React.FC<QrManagerViewProps> = ({ onOpenPublicMenu }
 
   if (!activeRestaurant) return null;
 
-  const baseUrl = window.location.origin;
-  const menuUrl = (tSlug?: string) =>
-    `${baseUrl}/?menu=${encodeURIComponent(activeRestaurant.slug)}${tSlug ? `&table=${encodeURIComponent(tSlug)}` : ''}`;
+  const menuUrl = (tSlug?: string) => buildPublicMenuUrl(activeRestaurant.slug, tSlug);
 
   const toggleOnlineOrdering = async () => {
     const next = !(activeRestaurant.onlineOrderingEnabled ?? true);

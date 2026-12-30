@@ -14,6 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { buildOrderTrackingUrl } from '../../lib/appUrl';
 import { assignDeliveryStaff, updateOrderStatus } from '../../lib/restaurantService';
 import {
   buildWhatsAppLink,
@@ -186,7 +187,7 @@ export const OrdersView: React.FC = () => {
 
   const copyTrackingLink = async (order: Order) => {
     if (!activeRestaurant || !order.trackingToken) return;
-    const url = `${window.location.origin}/?menu=${encodeURIComponent(activeRestaurant.slug)}&track=${encodeURIComponent(order.trackingToken)}`;
+    const url = buildOrderTrackingUrl(activeRestaurant.slug, order.trackingToken);
     try {
       await navigator.clipboard.writeText(url);
       toast('Live tracking link copied.', 'success');

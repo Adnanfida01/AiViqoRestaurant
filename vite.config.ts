@@ -5,7 +5,7 @@ import path from 'path';
 import { defineConfig, loadEnv } from 'vite';
 
 export default defineConfig(({ mode }) => {
-  const env = loadEnv(mode, process.cwd(), 'VITE_');
+  const env = loadEnv(mode, process.cwd(), ['VITE_', 'NEXT_PUBLIC_']);
 
   // Optional local fallback for AI Studio preview environments where
   // firebase-applet-config.json is present on disk. On GitHub / Cloudflare,
@@ -23,8 +23,16 @@ export default defineConfig(({ mode }) => {
   const pickFirebase = (envKey: string, jsonKey: string) =>
     env[envKey] || process.env[envKey] || localFirebase[jsonKey] || '';
 
+  const configuredAppUrl =
+    env.VITE_APP_URL ||
+    process.env.VITE_APP_URL ||
+    env.NEXT_PUBLIC_APP_URL ||
+    process.env.NEXT_PUBLIC_APP_URL ||
+    '';
+
   return {
     define: {
+      'import.meta.env.VITE_APP_URL': JSON.stringify(configuredAppUrl),
       'import.meta.env.VITE_FIREBASE_API_KEY': JSON.stringify(pickFirebase('VITE_FIREBASE_API_KEY', 'apiKey')),
       'import.meta.env.VITE_FIREBASE_AUTH_DOMAIN': JSON.stringify(pickFirebase('VITE_FIREBASE_AUTH_DOMAIN', 'authDomain')),
       'import.meta.env.VITE_FIREBASE_PROJECT_ID': JSON.stringify(pickFirebase('VITE_FIREBASE_PROJECT_ID', 'projectId')),

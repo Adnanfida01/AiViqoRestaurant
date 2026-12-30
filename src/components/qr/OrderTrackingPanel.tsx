@@ -13,6 +13,7 @@ import {
   Truck,
   XCircle,
 } from 'lucide-react';
+import { buildOrderTrackingUrl } from '../../lib/appUrl';
 import { subscribeOrderTracking } from '../../lib/restaurantService';
 import {
   buildWhatsAppLink,
@@ -129,7 +130,7 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
 
   const handleCopyLink = async () => {
     if (!tracking) return;
-    const url = `${window.location.origin}/?menu=${encodeURIComponent(tracking.restaurantSlug)}&track=${encodeURIComponent(tracking.token)}`;
+    const url = buildOrderTrackingUrl(tracking.restaurantSlug, tracking.token);
     try {
       await navigator.clipboard.writeText(url);
       setCopied(true);

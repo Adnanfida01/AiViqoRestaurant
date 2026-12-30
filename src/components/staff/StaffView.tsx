@@ -14,6 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { buildStaffInviteUrl, getAppBaseUrl } from '../../lib/appUrl';
 import { db } from '../../lib/firebase';
 import {
   createStaffInvitation,
@@ -32,9 +33,19 @@ import {
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { Modal } from '../ui/Modal';
 
+function formatInviteCreatedAt(value: unknown): string {
+  if (!value) return '—';
+  if (typeof value === 'string') return formatShortDate(value);
+  if (typeof value === 'object' && value !== null && 'toDate' in value && typeof (value as { toDate?: unknown }).toDate === 'function') {
+    return formatShortDate((value as { toDate: () => Date }).toDate().toISOString());
+  }
+  return '—';
+}
+
 export const StaffView: React.FC = () => {
   const { activeRestaurant, members, invitations, auditLogs, firebaseUser, profile, toast } = useApp();
   const [tab, setTab] = useState<'members' | 'invitations'>('members');
+  const [inviteFilter, setInviteFilter] = useState<'all' | 'pending' | 'accepted' | 'expired' | 'revoked'>('all');
   const [modalOpen, setModalOpen] = useState(false);
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -45,9 +56,12 @@ export const StaffView: React.FC = () => {
   const [vehicleRegNo, setVehicleRegNo] = useState('');
   const [deliveryZones, setDeliveryZones] = useState('');
   const [createdLink, setCreatedLink] = useState<string | null>(null);
+  const [createdCopied, setCreatedCopied] = useState(false);
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<RestaurantMember | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const officialDomain = getAppBaseUrl();
 
   const handleRoleChange = (nextRole: InvitableRole) => {
     setRole(nextRole);
@@ -80,8 +94,9 @@ export const StaffView: React.FC = () => {
         invitedByName: profile?.displayName || firebaseUser.displayName || 'Manager',
         expiresInDays: 7,
       });
-      const url = `${window.location.origin}/?invite=${encodeURIComponent(inv.token)}`;
+      const url = buildStaffInviteUrl(inv.token);
       setCreatedLink(url);
+      setCreatedCopied(false);
       setEmail('');
       setDisplayName('');
       setPhone('');
@@ -89,7 +104,7 @@ export const StaffView: React.FC = () => {
       setVehicleRegNo('');
       setDeliveryZones('');
       setTab('invitations');
-      toast('Secure invite link created! Share it with your team member.', 'success');
+      toast('Secure invite link created using your official domain!', 'success');
     } catch (err) {
       console.error(err);
       toast('Could not create staff invitation.', 'error');
@@ -99,14 +114,33 @@ export const StaffView: React.FC = () => {
   };
 
   const copyLink = async (token: string) => {
-    const url = `${window.location.origin}/?invite=${encodeURIComponent(token)}`;
+    const url = buildStaffInviteUrl(token);
     try {
       await navigator.clipboard.writeText(url);
       setCopiedToken(token);
-      toast('Invite link copied to clipboard.', 'success');
-      setTimeout(() => setCopiedToken(null), 2000);
+      toast(`Invitation link copied (${officialDomain.replace(/^https?:\/\//, '')}).`, 'success');
+      setTimeout(() => setCopiedToken(null), 2200);
     } catch {
       toast('Could not copy link in this browser.', 'error');
+    }
+  };
+
+  const handleResend = async (inv: StaffInvitation) => {
+    if (!activeRestaurant || !firebaseUser) return;
+    try {
+      await resendStaffInvitation(
+        inv.token,
+        activeRestaurant.id,
+        firebaseUser.uid,
+        profile?.displayName || firebaseUser.displayName || 'Manager'
+      );
+      const url = buildStaffInviteUrl(inv.token);
+      setCreatedLink(url);
+      setCreatedCopied(false);
+      setModalOpen(true);
+      toast('Invitation renewed for 7 days. Copy the updated official link to share.', 'success');
+    } catch {
+      toast('Could not renew invitation.', 'error');
     }
   };
 
@@ -123,14 +157,30 @@ export const StaffView: React.FC = () => {
     }
   };
 
-  const isExpired = (inv: StaffInvitation) =>
-    inv.status === 'pending' && new Date(inv.expiresAt).getTime() < Date.now();
+  const isExpired = (inv: StaffInvitation) => {
+    const ms = inv.expiresAtMs ?? new Date(inv.expiresAt).getTime();
+    return inv.status === 'pending' && ms < Date.now();
+  };
+
+  const getEffectiveStatus = (inv: StaffInvitation): 'pending' | 'accepted' | 'expired' | 'revoked' =>
+    isExpired(inv) ? 'expired' : inv.status;
 
   const sortedInvites = [...invitations].sort((a, b) =>
     (b.expiresAt || '').localeCompare(a.expiresAt || '')
   );
 
-  const pendingCount = sortedInvites.filter((i) => i.status === 'pending' && !isExpired(i)).length;
+  const counts = {
+    all: sortedInvites.length,
+    pending: sortedInvites.filter((i) => getEffectiveStatus(i) === 'pending').length,
+    accepted: sortedInvites.filter((i) => getEffectiveStatus(i) === 'accepted').length,
+    expired: sortedInvites.filter((i) => getEffectiveStatus(i) === 'expired').length,
+    revoked: sortedInvites.filter((i) => getEffectiveStatus(i) === 'revoked').length,
+  };
+  const pendingCount = counts.pending;
+  const filteredInvites =
+    inviteFilter === 'all'
+      ? sortedInvites
+      : sortedInvites.filter((i) => getEffectiveStatus(i) === inviteFilter);
 
   return (
     <div className="space-y-6 animate-page-in">
@@ -266,116 +316,153 @@ export const StaffView: React.FC = () => {
           </div>
         </div>
       ) : (
-        <div className="overflow-hidden rounded-3xl border border-[#E7E7F2] bg-white">
-          {sortedInvites.length === 0 ? (
-            <div className="p-10 text-center text-xs text-[#5D6078]">
-              No invitations sent yet. Click &ldquo;Invite Staff by Email&rdquo; to generate a secure invite link.
+        <div className="space-y-3">
+          {/* Status filter pills & official domain indicator */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(['all', 'pending', 'accepted', 'expired', 'revoked'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setInviteFilter(st)}
+                  className={`rounded-full px-3 py-1.5 text-[11px] font-bold capitalize transition-colors ${
+                    inviteFilter === st
+                      ? 'bg-[#7E75E6] text-white'
+                      : 'bg-white border border-[#E7E7F2] text-[#5D6078] hover:bg-[#F6F6FB]'
+                  }`}
+                >
+                  {st} ({counts[st]})
+                </button>
+              ))}
             </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead className="bg-[#F6F6FB] text-xs font-semibold text-[#5D6078]">
-                  <tr>
-                    <th className="px-6 py-3">Invitee</th>
-                    <th className="px-4 py-3">Role</th>
-                    <th className="px-4 py-3">Status</th>
-                    <th className="px-4 py-3">Expires</th>
-                    <th className="px-6 py-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#EFEFF7]">
-                  {sortedInvites.map((inv) => {
-                    const expired = isExpired(inv);
-                    const effStatus = expired ? 'expired' : inv.status;
-                    return (
-                      <tr key={inv.token}>
-                        <td className="px-6 py-3.5">
-                          <p className="font-semibold text-[#1A1A2E]">{inv.displayName}</p>
-                          <p className="text-xs text-[#5D6078]">{inv.invitedEmail}</p>
-                        </td>
-                        <td className="px-4 py-3.5 text-xs font-semibold text-[#6E64E6]">
-                          {getRoleLabel(inv.role)}
-                        </td>
-                        <td className="px-4 py-3.5 text-xs font-bold capitalize">
-                          <span
-                            className={`rounded-md px-2 py-0.5 ${
-                              effStatus === 'accepted'
-                                ? 'bg-[#E9F7EC] text-[#1F7A3E]'
-                                : effStatus === 'pending'
-                                ? 'bg-[#FEF7E0] text-[#9C6500]'
-                                : 'bg-[#FDECEC] text-[#B42318]'
-                            }`}
-                          >
-                            {effStatus}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-xs text-[#5D6078]">
-                          {formatShortDate(inv.expiresAt)}
-                        </td>
-                        <td className="px-6 py-3.5 text-right whitespace-nowrap">
-                          {inv.status !== 'accepted' && activeRestaurant && firebaseUser && (
-                            <div className="inline-flex items-center gap-1.5">
-                              {effStatus === 'pending' && (
-                                <button
-                                  type="button"
-                                  onClick={() => copyLink(inv.token)}
-                                  className="inline-flex items-center gap-1 rounded-xl bg-[#EAE7FD] px-2.5 py-1.5 text-[11px] font-bold text-[#4E46C6] hover:bg-[#DCD8FC]"
-                                >
-                                  {copiedToken === inv.token ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                                  Copy Link
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await resendStaffInvitation(
-                                    inv.token,
-                                    activeRestaurant.id,
-                                    firebaseUser.uid,
-                                    profile?.displayName || firebaseUser.displayName || 'Manager'
-                                  );
-                                  toast('Invite renewed for 7 more days.', 'success');
-                                }}
-                                title="Renew link (+7 days)"
-                                className="inline-flex items-center gap-1 rounded-xl border border-[#E7E7F2] px-2.5 py-1.5 text-[11px] font-semibold hover:bg-[#F6F6FB]"
-                              >
-                                <RefreshCw className="h-3 w-3" />
-                                Renew
-                              </button>
-                              {effStatus === 'pending' && (
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    await revokeStaffInvitation(
-                                      inv.token,
-                                      activeRestaurant.id,
-                                      firebaseUser.uid,
-                                      profile?.displayName || firebaseUser.displayName || 'Manager'
-                                    );
-                                    toast('Invitation revoked.', 'info');
-                                  }}
-                                  title="Revoke invite"
-                                  className="inline-flex items-center gap-1 rounded-xl bg-[#FDECEC] px-2.5 py-1.5 text-[11px] font-bold text-[#B42318] hover:bg-[#F8D6D6]"
-                                >
-                                  <XCircle className="h-3 w-3" />
-                                  Revoke
-                                </button>
-                              )}
-                            </div>
-                          )}
-                          {inv.status === 'accepted' && (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1F7A3E]">
-                              <UserCheck className="h-3.5 w-3.5" /> Joined
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#ECF8EC] px-3 py-1 text-[11px] font-semibold text-[#1F7A3E]">
+              <Link2 className="h-3.5 w-3.5" />
+              {officialDomain.replace(/^https?:\/\//, '')}/invite/...
+            </span>
+          </div>
+
+          <div className="overflow-hidden rounded-3xl border border-[#E7E7F2] bg-white">
+            {filteredInvites.length === 0 ? (
+              <div className="p-10 text-center text-xs text-[#5D6078]">
+                {sortedInvites.length === 0
+                  ? 'No invitations sent yet. Click "Invite Staff by Email" to generate a secure invite link.'
+                  : `No ${inviteFilter} invitations found.`}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-[#F6F6FB] text-xs font-semibold text-[#5D6078]">
+                    <tr>
+                      <th className="px-6 py-3">Invitee</th>
+                      <th className="px-4 py-3">Role</th>
+                      <th className="px-4 py-3">Status</th>
+                      <th className="px-4 py-3">Invited</th>
+                      <th className="px-4 py-3">Expires</th>
+                      <th className="px-6 py-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EFEFF7]">
+                    {filteredInvites.map((inv) => {
+                      const effStatus = getEffectiveStatus(inv);
+                      return (
+                        <tr key={inv.token}>
+                          <td className="px-6 py-3.5">
+                            <p className="font-semibold text-[#1A1A2E]">{inv.displayName}</p>
+                            <p className="font-mono text-xs text-[#5D6078]">{inv.invitedEmail}</p>
+                          </td>
+                          <td className="px-4 py-3.5 text-xs font-semibold text-[#6E64E6]">
+                            {getRoleLabel(inv.role)}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs font-bold capitalize">
+                            <span
+                              className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] ${
+                                effStatus === 'accepted'
+                                  ? 'bg-[#E9F7EC] text-[#1F7A3E]'
+                                  : effStatus === 'pending'
+                                  ? 'bg-[#FEF7E0] text-[#9C6500]'
+                                  : effStatus === 'expired'
+                                  ? 'bg-[#FEF0E3] text-[#B45309]'
+                                  : 'bg-[#FDECEC] text-[#B42318]'
+                              }`}
+                            >
+                              {effStatus}
                             </span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
+                          </td>
+                          <td className="px-4 py-3.5 font-mono text-xs text-[#5D6078] whitespace-nowrap">
+                            {formatInviteCreatedAt(inv.createdAt)}
+                          </td>
+                          <td className="px-4 py-3.5 font-mono text-xs text-[#5D6078] whitespace-nowrap">
+                            {formatShortDate(inv.expiresAt)}
+                          </td>
+                          <td className="px-6 py-3.5 text-right whitespace-nowrap">
+                            {inv.status !== 'accepted' && activeRestaurant && firebaseUser && (
+                              <div className="inline-flex items-center gap-1.5">
+                                {effStatus === 'pending' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => copyLink(inv.token)}
+                                    className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-bold transition-colors ${
+                                      copiedToken === inv.token
+                                        ? 'bg-[#E9F7EC] text-[#1F7A3E]'
+                                        : 'bg-[#EAE7FD] text-[#4E46C6] hover:bg-[#DCD8FC]'
+                                    }`}
+                                  >
+                                    {copiedToken === inv.token ? (
+                                      <>
+                                        <Check className="h-3 w-3" /> Copied!
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="h-3 w-3" /> Copy Link
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleResend(inv)}
+                                  title="Resend & renew link (+7 days)"
+                                  className="inline-flex items-center gap-1 rounded-xl border border-[#E7E7F2] px-2.5 py-1.5 text-[11px] font-semibold hover:bg-[#F6F6FB]"
+                                >
+                                  <RefreshCw className="h-3 w-3" />
+                                  Resend
+                                </button>
+                                {effStatus === 'pending' && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await revokeStaffInvitation(
+                                        inv.token,
+                                        activeRestaurant.id,
+                                        firebaseUser.uid,
+                                        profile?.displayName || firebaseUser.displayName || 'Manager'
+                                      );
+                                      toast('Invitation revoked.', 'info');
+                                    }}
+                                    title="Revoke invite"
+                                    className="inline-flex items-center gap-1 rounded-xl bg-[#FDECEC] px-2.5 py-1.5 text-[11px] font-bold text-[#B42318] hover:bg-[#F8D6D6]"
+                                  >
+                                    <XCircle className="h-3 w-3" />
+                                    Revoke
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                            {inv.status === 'accepted' && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1F7A3E]">
+                                <UserCheck className="h-3.5 w-3.5" /> Joined
+                                {inv.acceptedAt ? ` ${formatShortDate(inv.acceptedAt)}` : ''}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -399,18 +486,24 @@ export const StaffView: React.FC = () => {
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title="Invite Staff Member"
-        subtitle="Creates a single-use cryptographic link tied to the exact email & role"
+        title={createdLink ? 'Invitation Link Ready' : 'Invite Staff Member'}
+        subtitle={
+          createdLink
+            ? `Uses official domain: ${officialDomain.replace(/^https?:\/\//, '')}`
+            : 'Creates a single-use cryptographic link tied to the exact email & role'
+        }
         maxWidthClass="max-w-lg"
       >
         {createdLink ? (
           <div className="space-y-4">
             <div className="rounded-2xl bg-[#E9F7EC] p-4 text-xs text-[#1B4332] space-y-2">
               <p className="flex items-center gap-1.5 font-bold text-[#1F7A3E]">
-                <Link2 className="h-4 w-4" /> Secure Invite Link Ready
+                <Link2 className="h-4 w-4" /> Official Invite Link Ready
               </p>
               <p>
-                Share this link with the invited team member. When they sign in or create an account using that exact email, they will join <span className="font-bold">{activeRestaurant?.name}</span> automatically.
+                Share this link with the invited team member. It opens directly on{' '}
+                <strong className="font-mono">{officialDomain.replace(/^https?:\/\//, '')}</strong>, where they can sign in or create an account with their invited email and explicitly accept to join{' '}
+                <span className="font-bold">{activeRestaurant?.name}</span>.
               </p>
               <div className="break-all rounded-xl border border-[#B0E69E] bg-white p-2.5 font-mono text-[11px] select-all">
                 {createdLink}
@@ -422,14 +515,26 @@ export const StaffView: React.FC = () => {
                 onClick={async () => {
                   try {
                     await navigator.clipboard.writeText(createdLink);
-                    toast('Link copied!', 'success');
+                    setCreatedCopied(true);
+                    toast('Official invitation link copied!', 'success');
+                    setTimeout(() => setCreatedCopied(false), 2500);
                   } catch {
                     toast('Select and copy the link manually.', 'info');
                   }
                 }}
-                className="btn-press inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl bg-[#6E64E6] text-xs font-bold text-white"
+                className={`btn-press inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl text-xs font-bold text-white transition-colors ${
+                  createdCopied ? 'bg-[#1F7A3E]' : 'bg-[#6E64E6] hover:bg-[#5A50D4]'
+                }`}
               >
-                <Copy className="h-4 w-4" /> Copy Invite Link
+                {createdCopied ? (
+                  <>
+                    <Check className="h-4 w-4" /> Link Copied!
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-4 w-4" /> Copy Invite Link
+                  </>
+                )}
               </button>
               <button
                 type="button"

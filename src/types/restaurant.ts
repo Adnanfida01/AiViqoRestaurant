@@ -152,6 +152,7 @@ export interface StaffInvitation {
   permissions?: string[];
   status: StaffInvitationStatus;
   expiresAt: string;
+  expiresAtMs?: number;
   invitedByUid: string;
   invitedByName: string;
   acceptedByUid?: string;
