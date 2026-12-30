@@ -31,6 +31,7 @@ export default defineConfig(({ mode }) => {
     '';
 
   return {
+    base: '/',
     define: {
       'import.meta.env.VITE_APP_URL': JSON.stringify(configuredAppUrl),
       'import.meta.env.VITE_FIREBASE_API_KEY': JSON.stringify(pickFirebase('VITE_FIREBASE_API_KEY', 'apiKey')),
