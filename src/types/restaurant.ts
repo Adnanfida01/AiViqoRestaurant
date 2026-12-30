@@ -1,13 +1,30 @@
-export type UserRole = 'super_admin' | 'owner' | 'manager' | 'cashier' | 'kitchen';
+export type UserRole =
+  | 'super_admin'
+  | 'owner'
+  | 'manager'
+  | 'cashier'
+  | 'kitchen'
+  | 'waiter'
+  | 'inventory_manager'
+  | 'delivery';
 export type TenantRole = Exclude<UserRole, 'super_admin'>;
+export type InvitableRole = Exclude<TenantRole, 'owner'>;
 export type AccountStatus = 'active' | 'inactive';
 export type RestaurantStatus = 'active' | 'suspended';
 export type SubscriptionPlan = 'starter' | 'growth' | 'enterprise';
 
 export type OrderSource = 'pos' | 'qr_menu';
 export type OrderType = 'dine_in' | 'takeaway' | 'delivery';
-export type PaymentMethod = 'cash' | 'card' | 'easypaisa' | 'jazzcash' | 'bank';
-export type PaymentStatus = 'unpaid' | 'paid' | 'refunded';
+export type PaymentMethod = 'cash' | 'card' | 'online' | 'easypaisa' | 'jazzcash' | 'bank';
+export type PaymentStatus = 'unpaid' | 'paid' | 'failed' | 'refunded';
+export type DeliveryStatus =
+  | 'awaiting_assignment'
+  | 'assigned'
+  | 'picked_up'
+  | 'out_for_delivery'
+  | 'delivered'
+  | 'failed_delivery'
+  | 'cancelled';
 export type OrderStatus =
   | 'pending'
   | 'confirmed'
@@ -55,6 +72,29 @@ export interface UserProfile {
   updatedAt?: unknown;
 }
 
+export interface PaymentSettings {
+  cashEnabled: boolean;
+  bankTransferEnabled: boolean;
+  onlinePaymentEnabled: boolean;
+  cardEnabled: boolean;
+  bankName?: string;
+  accountHolderName?: string;
+  accountNumberOrIban?: string;
+  bankInstructions?: string;
+  onlineInstructions?: string;
+}
+
+export interface DeliverySettings {
+  deliveryEnabled: boolean;
+  fixedFee: number;
+  freeDeliveryThreshold: number;
+  minOrderAmount: number;
+  deliveryEtaMin: number;
+  deliveryEtaMax: number;
+  prepWorkloadBufferMin: number;
+  serviceAreas?: string;
+}
+
 export interface Restaurant {
   id: string;
   name: string;
@@ -77,6 +117,8 @@ export interface Restaurant {
   ownerUid: string;
   loyaltyEarnPer100?: number;
   loyaltyRedeemValue?: number;
+  paymentSettings?: PaymentSettings;
+  deliverySettings?: DeliverySettings;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -88,6 +130,36 @@ export interface RestaurantMember {
   role: TenantRole;
   status: AccountStatus;
   restaurantId: string;
+  permissions?: string[];
+  phone?: string;
+  vehicleType?: string;
+  vehicleRegNo?: string;
+  deliveryZones?: string;
+  inviteToken?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type StaffInvitationStatus = 'pending' | 'accepted' | 'revoked' | 'expired';
+
+export interface StaffInvitation {
+  token: string;
+  restaurantId: string;
+  restaurantName: string;
+  invitedEmail: string;
+  displayName: string;
+  role: InvitableRole;
+  permissions?: string[];
+  status: StaffInvitationStatus;
+  expiresAt: string;
+  invitedByUid: string;
+  invitedByName: string;
+  acceptedByUid?: string;
+  acceptedAt?: string;
+  phone?: string;
+  vehicleType?: string;
+  vehicleRegNo?: string;
+  deliveryZones?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -193,16 +265,31 @@ export interface Order {
   customerName?: string;
   customerPhone?: string;
   customerAddress?: string;
+  deliveryArea?: string;
+  deliveryInstructions?: string;
   items: OrderItemSnapshot[];
   subtotal: number;
   discountAmount?: number;
   discountReason?: string;
   taxRate?: number;
   taxAmount: number;
+  deliveryFee?: number;
   total: number;
   paymentMethod?: PaymentMethod;
+  paymentReference?: string;
   paymentStatus: PaymentStatus;
   status: OrderStatus;
+  deliveryStatus?: DeliveryStatus;
+  deliveryStaffUid?: string;
+  deliveryStaffName?: string;
+  deliveryStaffPhone?: string;
+  assignedAt?: string;
+  pickedUpAt?: string;
+  deliveredAt?: string;
+  deliveryNotes?: string;
+  etaMinMinutes?: number;
+  etaMaxMinutes?: number;
+  delayedReason?: string;
   notes?: string;
   inventoryDeducted?: boolean;
   loyaltyPointsAwarded?: boolean;
@@ -232,10 +319,20 @@ export interface OrderTrackingDoc {
   discountAmount?: number;
   taxRate?: number;
   taxAmount: number;
+  deliveryFee?: number;
   total: number;
   paymentMethod?: PaymentMethod;
+  paymentReference?: string;
   paymentStatus: PaymentStatus;
   status: OrderStatus;
+  deliveryStatus?: DeliveryStatus;
+  deliveryStaffName?: string;
+  assignedAt?: string;
+  pickedUpAt?: string;
+  deliveredAt?: string;
+  etaMinMinutes?: number;
+  etaMaxMinutes?: number;
+  delayedReason?: string;
   notes?: string;
   orderedAt: string;
   history?: OrderHistoryEvent[];
@@ -372,6 +469,8 @@ export interface PublicMenu {
   taxRate?: number;
   operatingHours?: string;
   onlineOrderingEnabled: boolean;
+  paymentSettings?: PaymentSettings;
+  deliverySettings?: DeliverySettings;
   categories: Pick<MenuCategory, 'id' | 'name' | 'nameUr' | 'sortOrder' | 'active' | 'imageUrl'>[];
   products: Pick<
     MenuProduct,
@@ -402,6 +501,7 @@ export type AppSection =
   | 'pos'
   | 'orders'
   | 'kitchen'
+  | 'delivery'
   | 'menu'
   | 'qr_menu'
   | 'inventory'
@@ -422,4 +522,42 @@ export const ALLOWED_ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   out_for_delivery: ['completed', 'cancelled'],
   completed: [],
   cancelled: [],
+};
+
+export const ALL_PERMISSION_OPTIONS: { key: string; label: string }[] = [
+  { key: 'orders_manage', label: 'Manage Orders' },
+  { key: 'pos_checkout', label: 'POS Checkout' },
+  { key: 'kitchen_display', label: 'Kitchen Display' },
+  { key: 'delivery_manage', label: 'Assign Deliveries' },
+  { key: 'delivery_execute', label: 'Fulfill Assigned Deliveries' },
+  { key: 'menu_edit', label: 'Edit Menu & Pricing' },
+  { key: 'inventory_edit', label: 'Manage Inventory' },
+  { key: 'expenses_view', label: 'View Expenses' },
+  { key: 'reports_view', label: 'View Reports' },
+  { key: 'customers_manage', label: 'Manage Customers & Loyalty' },
+  { key: 'reservations_manage', label: 'Manage Reservations' },
+  { key: 'staff_manage', label: 'Manage Staff & Invites' },
+  { key: 'settings_manage', label: 'Manage Restaurant Settings' },
+];
+
+export const DEFAULT_ROLE_PERMISSIONS: Record<TenantRole, string[]> = {
+  owner: ALL_PERMISSION_OPTIONS.map((p) => p.key),
+  manager: [
+    'orders_manage',
+    'pos_checkout',
+    'kitchen_display',
+    'delivery_manage',
+    'menu_edit',
+    'inventory_edit',
+    'expenses_view',
+    'reports_view',
+    'customers_manage',
+    'reservations_manage',
+    'staff_manage',
+  ],
+  cashier: ['orders_manage', 'pos_checkout', 'customers_manage', 'reservations_manage'],
+  kitchen: ['kitchen_display'],
+  waiter: ['orders_manage', 'pos_checkout', 'reservations_manage'],
+  inventory_manager: ['inventory_edit'],
+  delivery: ['delivery_execute'],
 };

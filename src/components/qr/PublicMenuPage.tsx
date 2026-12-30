@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Banknote,
   Bookmark,
+  Building2,
   ChevronRight,
   Clock,
+  CreditCard,
   Flame,
   History,
   Loader2,
@@ -11,6 +14,8 @@ import {
   Plus,
   Search,
   ShoppingBag,
+  Smartphone,
+  Truck,
   Users,
 } from 'lucide-react';
 import { createRestaurantOrder, getPublicMenuBySlug } from '../../lib/restaurantService';
@@ -20,6 +25,8 @@ import {
   updateGuestOrderStatus,
 } from '../../lib/guestOrders';
 import {
+  calculateDeliveryFee,
+  calculateOrderEta,
   calculateOrderTotals,
   formatCurrency,
   formatShortDate,
@@ -33,6 +40,7 @@ import type {
   OrderItemSnapshot,
   OrderStatus,
   OrderType,
+  PaymentMethod,
   PublicMenu,
   Restaurant,
 } from '../../types/restaurant';
@@ -72,6 +80,10 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
   const [custName, setCustName] = useState('');
   const [custPhone, setCustPhone] = useState('');
   const [custAddress, setCustAddress] = useState('');
+  const [deliveryArea, setDeliveryArea] = useState('');
+  const [deliveryInstructions, setDeliveryInstructions] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
+  const [paymentReference, setPaymentReference] = useState('');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -125,9 +137,82 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
       );
   }, [menu, selectedCat, menuTab, search]);
 
+  const deliveryEnabled = menu?.deliverySettings?.deliveryEnabled ?? true;
+
+  const availablePaymentMethods = useMemo(() => {
+    const ps = menu?.paymentSettings;
+    const list: { key: PaymentMethod; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }[] = [];
+    if (!ps || ps.cashEnabled !== false) {
+      list.push({
+        key: 'cash',
+        label: orderType === 'delivery' ? 'Cash on Delivery' : 'Cash at Restaurant',
+        sub: 'Pay in cash when receiving your order',
+        icon: Banknote,
+      });
+    }
+    if (ps?.bankTransferEnabled) {
+      list.push({
+        key: 'bank',
+        label: 'Bank Transfer',
+        sub: 'Transfer to restaurant bank account & share ref',
+        icon: Building2,
+      });
+    }
+    if (ps?.onlinePaymentEnabled) {
+      list.push({
+        key: 'online',
+        label: 'Online Payment',
+        sub: 'Wallet / manual verification (no live gateway yet)',
+        icon: Smartphone,
+      });
+    }
+    if (ps?.cardEnabled) {
+      list.push({
+        key: 'card',
+        label: 'Debit / Credit Card',
+        sub: 'Card collected on POS machine (no online charge)',
+        icon: CreditCard,
+      });
+    }
+    if (list.length === 0) {
+      list.push({
+        key: 'cash',
+        label: orderType === 'delivery' ? 'Cash on Delivery' : 'Cash at Restaurant',
+        sub: 'Pay in cash when receiving your order',
+        icon: Banknote,
+      });
+    }
+    return list;
+  }, [menu?.paymentSettings, orderType]);
+
+  useEffect(() => {
+    if (availablePaymentMethods.length > 0 && !availablePaymentMethods.some((m) => m.key === paymentMethod)) {
+      setPaymentMethod(availablePaymentMethods[0].key);
+    }
+  }, [availablePaymentMethods, paymentMethod]);
+
+  const rawSubtotal = useMemo(
+    () => cart.reduce((sum, i) => sum + i.lineTotal, 0),
+    [cart]
+  );
+
+  const deliveryFee = useMemo(
+    () => calculateDeliveryFee(orderType, rawSubtotal, menu?.deliverySettings),
+    [orderType, rawSubtotal, menu?.deliverySettings]
+  );
+
+  const minOrderAmount = orderType === 'delivery' ? Math.max(0, Number(menu?.deliverySettings?.minOrderAmount || 0)) : 0;
+  const belowMinOrder = orderType === 'delivery' && minOrderAmount > 0 && rawSubtotal < minOrderAmount;
+  const freeDeliveryThreshold = Math.max(0, Number(menu?.deliverySettings?.freeDeliveryThreshold || 0));
+
   const totals = useMemo(
-    () => calculateOrderTotals(cart, 0, menu?.taxRate ?? 0),
-    [cart, menu]
+    () => calculateOrderTotals(cart, 0, menu?.taxRate ?? 0, deliveryFee),
+    [cart, menu?.taxRate, deliveryFee]
+  );
+
+  const eta = useMemo(
+    () => calculateOrderEta(cart, menu?.products || [], orderType, menu?.deliverySettings),
+    [cart, menu?.products, orderType, menu?.deliverySettings]
   );
 
   const cartCount = cart.reduce((s, i) => s + i.qty, 0);
@@ -214,8 +299,16 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
       setErrorMsg('Please enter your name and phone number.');
       return;
     }
-    if (orderType === 'delivery' && !custAddress.trim()) {
-      setErrorMsg('Please provide your delivery address.');
+    if (orderType === 'delivery' && !deliveryEnabled) {
+      setErrorMsg('Delivery is currently unavailable. Please choose takeaway or dine-in.');
+      return;
+    }
+    if (orderType === 'delivery' && (!custAddress.trim() || !deliveryArea.trim())) {
+      setErrorMsg('Please provide your delivery address and area/location.');
+      return;
+    }
+    if (belowMinOrder) {
+      setErrorMsg(`Minimum order for delivery is ${formatCurrency(minOrderAmount, menu.currency)}.`);
       return;
     }
     setSubmitting(true);
@@ -230,6 +323,8 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
         ownerUid: 'public',
         phone: menu.phone,
         address: menu.address,
+        paymentSettings: menu.paymentSettings,
+        deliverySettings: menu.deliverySettings,
       };
       const created = await createRestaurantOrder({
         restaurant: pseudoRestaurant,
@@ -240,7 +335,13 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
         customerName: custName.trim(),
         customerPhone: custPhone.trim(),
         customerAddress: orderType === 'delivery' ? custAddress.trim() : undefined,
+        deliveryArea: orderType === 'delivery' ? deliveryArea.trim() : undefined,
+        deliveryInstructions: orderType === 'delivery' ? deliveryInstructions.trim() || undefined : undefined,
         items: cart,
+        paymentMethod,
+        paymentReference: (paymentMethod === 'bank' || paymentMethod === 'online') && paymentReference.trim()
+          ? paymentReference.trim()
+          : undefined,
         notes: notes.trim() || undefined,
         actorName: custName.trim(),
         productsCatalog: menu.products as MenuProduct[],
@@ -266,6 +367,8 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
 
       setCart([]);
       setNotes('');
+      setDeliveryInstructions('');
+      setPaymentReference('');
       setCartOpen(false);
     } catch (err) {
       console.error(err);
@@ -746,7 +849,14 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
                   onClick={addDetailToCart}
                   className="btn-press min-h-[48px] w-full rounded-2xl bg-[#EE6C9C] text-sm font-bold text-white hover:bg-[#E1588B]"
                 >
-                  Add to Order · {formatCurrency(detailProd.price, menu.currency)}
+                  {(() => {
+                    const v = detailProd.variants?.find((x) => x.name === pickedVariant);
+                    const addonsSum = (detailProd.addons || [])
+                      .filter((a) => pickedAddons.includes(a.name))
+                      .reduce((s, a) => s + a.price, 0);
+                    const liveUnit = Math.max(0, detailProd.price + (v?.priceDelta || 0) + addonsSum);
+                    return `Add to Order · ${formatCurrency(liveUnit, menu.currency)}`;
+                  })()}
                 </button>
               </div>
             );
@@ -756,8 +866,8 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
       {/* Cart & Checkout Modal */}
       <Modal open={cartOpen} onClose={() => setCartOpen(false)} title="Your Order">
         <form onSubmit={submitOrder} className="space-y-4">
-          <div className="grid grid-cols-3 gap-1 rounded-2xl bg-[#F5F4FC] p-1">
-            {(['dine_in', 'takeaway', 'delivery'] as OrderType[]).map((t) => (
+          <div className={`grid gap-1 rounded-2xl bg-[#F5F4FC] p-1 ${deliveryEnabled ? 'grid-cols-3' : 'grid-cols-2'}`}>
+            {(['dine_in', 'takeaway', ...(deliveryEnabled ? ['delivery'] : [])] as OrderType[]).map((t) => (
               <button
                 key={t}
                 type="button"
@@ -771,6 +881,16 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
             ))}
           </div>
 
+          {cart.length > 0 && (
+            <div className="flex items-center justify-between rounded-2xl bg-[#EAE7FD]/70 px-3.5 py-2.5 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-bold text-[#4E46C6]">
+                <Clock className="h-3.5 w-3.5" />
+                Estimated {orderType === 'delivery' ? 'Delivery' : 'Ready'} Time
+              </span>
+              <span className="font-mono font-extrabold text-[#1B1B2F]">{eta.label}</span>
+            </div>
+          )}
+
           <div className="space-y-2 border-y border-[#F2F1FA] py-3">
             {cart.length === 0 ? (
               <p className="py-4 text-center text-xs text-[#5F627A]">Your cart is empty.</p>
@@ -779,6 +899,13 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
                 <div key={idx} className="flex items-center justify-between gap-2 text-xs">
                   <div className="min-w-0">
                     <p className="truncate font-bold text-[#1B1B2F]">{item.productName}</p>
+                    {(item.variantName || (item.addons && item.addons.length > 0)) && (
+                      <p className="truncate text-[11px] text-[#655BD6]">
+                        {item.variantName ? item.variantName : ''}
+                        {item.variantName && item.addons?.length ? ' · ' : ''}
+                        {item.addons?.map((a) => `+${a.name}`).join(', ')}
+                      </p>
+                    )}
                     <p className="font-mono text-[#5F627A]">
                       {formatCurrency(item.lineTotal, menu.currency)}
                     </p>
@@ -839,7 +966,7 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
               required
               value={custName}
               onChange={(e) => setCustName(e.target.value)}
-              placeholder="Your name *"
+              placeholder="Your full name *"
               className="min-h-[42px] rounded-xl border border-[#EAE9F4] bg-[#F5F4FC] px-3.5 text-sm focus:border-[#7E75E6] focus:bg-white focus:outline-none"
             />
             <input
@@ -851,27 +978,132 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
               className="min-h-[42px] rounded-xl border border-[#EAE9F4] bg-[#F5F4FC] px-3.5 text-sm focus:border-[#7E75E6] focus:bg-white focus:outline-none"
             />
           </div>
+
           {orderType === 'delivery' && (
-            <input
-              type="text"
-              required
-              value={custAddress}
-              onChange={(e) => setCustAddress(e.target.value)}
-              placeholder="Full delivery address *"
-              className="min-h-[42px] w-full rounded-xl border border-[#EAE9F4] bg-[#F5F4FC] px-3.5 text-sm focus:border-[#7E75E6] focus:bg-white focus:outline-none"
-            />
+            <div className="space-y-2.5 rounded-2xl border border-[#EAE9F4] bg-[#FAF9FE] p-3">
+              <p className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#655BD6]">
+                <Truck className="h-3.5 w-3.5" /> Delivery Details
+              </p>
+              <input
+                type="text"
+                required
+                value={custAddress}
+                onChange={(e) => setCustAddress(e.target.value)}
+                placeholder="House / Street / Building address *"
+                className="min-h-[40px] w-full rounded-xl border border-[#EAE9F4] bg-white px-3 text-xs focus:border-[#7E75E6] focus:outline-none"
+              />
+              <input
+                type="text"
+                required
+                value={deliveryArea}
+                onChange={(e) => setDeliveryArea(e.target.value)}
+                placeholder={
+                  menu.deliverySettings?.serviceAreas
+                    ? `Area / Location * (e.g. ${menu.deliverySettings.serviceAreas.split(',')[0].trim()})`
+                    : 'Area / Neighborhood / Location *'
+                }
+                className="min-h-[40px] w-full rounded-xl border border-[#EAE9F4] bg-white px-3 text-xs focus:border-[#7E75E6] focus:outline-none"
+              />
+              <input
+                type="text"
+                value={deliveryInstructions}
+                onChange={(e) => setDeliveryInstructions(e.target.value)}
+                placeholder="Delivery instructions (gate code, landmark — optional)"
+                className="min-h-[40px] w-full rounded-xl border border-[#EAE9F4] bg-white px-3 text-xs focus:border-[#7E75E6] focus:outline-none"
+              />
+            </div>
           )}
+
+          {/* Payment Method Selection */}
+          <div className="space-y-2">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-[#5F627A]">
+              Payment Method
+            </p>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {availablePaymentMethods.map((m) => {
+                const Icon = m.icon;
+                const active = paymentMethod === m.key;
+                return (
+                  <button
+                    key={m.key}
+                    type="button"
+                    onClick={() => setPaymentMethod(m.key)}
+                    className={`flex items-start gap-2.5 rounded-2xl border p-3 text-left transition-colors ${
+                      active
+                        ? 'border-[#7E75E6] bg-[#EAE7FD]/70 text-[#1B1B2F]'
+                        : 'border-[#EAE9F4] bg-white text-[#5F627A] hover:bg-[#FAF9FE]'
+                    }`}
+                  >
+                    <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${active ? 'text-[#655BD6]' : 'text-[#8A8DA4]'}`} />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#1B1B2F]">{m.label}</p>
+                      <p className="text-[10px] leading-snug text-[#5F627A]">{m.sub}</p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {paymentMethod === 'bank' && menu.paymentSettings?.bankTransferEnabled && (
+              <div className="rounded-2xl border border-[#DCD8FC] bg-[#F5F4FC] p-3 text-xs space-y-1.5">
+                <p className="font-bold text-[#4E46C6]">Bank Transfer Details</p>
+                {menu.paymentSettings.bankName && (
+                  <p><span className="text-[#5F627A]">Bank:</span> <span className="font-semibold">{menu.paymentSettings.bankName}</span></p>
+                )}
+                {menu.paymentSettings.accountHolderName && (
+                  <p><span className="text-[#5F627A]">Account Title:</span> <span className="font-semibold">{menu.paymentSettings.accountHolderName}</span></p>
+                )}
+                {menu.paymentSettings.accountNumberOrIban && (
+                  <p><span className="text-[#5F627A]">Account / IBAN:</span> <span className="font-mono font-bold select-all">{menu.paymentSettings.accountNumberOrIban}</span></p>
+                )}
+                {menu.paymentSettings.bankInstructions && (
+                  <p className="text-[11px] text-[#5F627A]">{menu.paymentSettings.bankInstructions}</p>
+                )}
+                <input
+                  type="text"
+                  value={paymentReference}
+                  onChange={(e) => setPaymentReference(e.target.value)}
+                  placeholder="Transfer reference / transaction ID (optional)"
+                  className="mt-1 min-h-[38px] w-full rounded-xl border border-[#DCD8FC] bg-white px-3 text-xs focus:border-[#7E75E6] focus:outline-none"
+                />
+                <p className="text-[10px] font-semibold text-[#9C6500]">
+                  Status starts as Pending until restaurant staff verifies your transfer.
+                </p>
+              </div>
+            )}
+
+            {paymentMethod === 'online' && menu.paymentSettings?.onlinePaymentEnabled && (
+              <div className="rounded-2xl border border-[#F2D5E4] bg-[#FDF6FA] p-3 text-xs space-y-1.5">
+                <p className="font-bold text-[#B83268]">Online Payment Instructions</p>
+                <p className="text-[11px] text-[#5F627A]">
+                  {menu.paymentSettings.onlineInstructions || 'Please transfer using the restaurant wallet details and enter your transaction reference below.'}
+                </p>
+                <input
+                  type="text"
+                  value={paymentReference}
+                  onChange={(e) => setPaymentReference(e.target.value)}
+                  placeholder="Transaction ID / reference (optional)"
+                  className="mt-1 min-h-[38px] w-full rounded-xl border border-[#F2D5E4] bg-white px-3 text-xs focus:border-[#B83268] focus:outline-none"
+                />
+                <p className="text-[10px] font-semibold text-[#9C6500]">
+                  Manual verification only — no automated online gateway is charged here.
+                </p>
+              </div>
+            )}
+          </div>
+
           <input
             type="text"
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
-            placeholder="Special requests (optional)"
+            placeholder="Kitchen notes / special requests (optional)"
             className="min-h-[42px] w-full rounded-xl border border-[#EAE9F4] bg-[#F5F4FC] px-3.5 text-sm focus:border-[#7E75E6] focus:bg-white focus:outline-none"
           />
 
-          <div className="space-y-1 rounded-2xl bg-[#F5F4FC] p-3.5 text-xs">
+          {/* Full Pricing Breakdown */}
+          <div className="space-y-1.5 rounded-2xl bg-[#F5F4FC] p-3.5 text-xs">
             <div className="flex justify-between text-[#5F627A]">
-              <span>Subtotal</span>
+              <span>Subtotal (incl. options &amp; add-ons)</span>
               <span className="font-mono tabular-nums">
                 {formatCurrency(totals.subtotal, menu.currency)}
               </span>
@@ -882,7 +1114,20 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
                 {formatCurrency(totals.taxAmount, menu.currency)}
               </span>
             </div>
-            <div className="flex justify-between pt-1.5 text-sm font-extrabold text-[#1B1B2F]">
+            {orderType === 'delivery' && (
+              <div className="flex justify-between text-[#5F627A]">
+                <span>Delivery Fee</span>
+                <span className={`font-mono font-bold tabular-nums ${deliveryFee === 0 ? 'text-[#1F7A3E]' : ''}`}>
+                  {deliveryFee === 0 ? 'FREE' : formatCurrency(deliveryFee, menu.currency)}
+                </span>
+              </div>
+            )}
+            {orderType === 'delivery' && freeDeliveryThreshold > 0 && rawSubtotal < freeDeliveryThreshold && (
+              <p className="text-[10px] font-semibold text-[#655BD6]">
+                Add {formatCurrency(freeDeliveryThreshold - rawSubtotal, menu.currency)} more for free delivery!
+              </p>
+            )}
+            <div className="flex justify-between border-t border-[#E6E4F2] pt-2 text-sm font-extrabold text-[#1B1B2F]">
               <span>Total</span>
               <span className="font-mono tabular-nums">
                 {formatCurrency(totals.total, menu.currency)}
@@ -890,18 +1135,24 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
             </div>
           </div>
 
+          {belowMinOrder && (
+            <p className="rounded-xl bg-[#FEF7E0] px-3 py-2 text-xs font-semibold text-[#9C6500]">
+              Minimum order for delivery is {formatCurrency(minOrderAmount, menu.currency)}.
+            </p>
+          )}
+
           {errorMsg && <p className="text-xs font-semibold text-[#B42318]">{errorMsg}</p>}
 
           <button
             type="submit"
-            disabled={submitting || cart.length === 0 || !menu.onlineOrderingEnabled}
+            disabled={submitting || cart.length === 0 || !menu.onlineOrderingEnabled || belowMinOrder}
             className="btn-press inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-[#7E75E6] text-sm font-bold text-white shadow-soft hover:bg-[#655BD6] disabled:opacity-50"
           >
             {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
             {submitting
               ? 'Submitting Order...'
               : menu.onlineOrderingEnabled
-              ? 'Place Order & Track Live'
+              ? `Place Order · ${formatCurrency(totals.total, menu.currency)}`
               : 'Online Ordering Paused'}
           </button>
         </form>

@@ -14,13 +14,18 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { updateOrderStatus } from '../../lib/restaurantService';
+import { assignDeliveryStaff, updateOrderStatus } from '../../lib/restaurantService';
 import {
   buildWhatsAppLink,
   formatCurrency,
   formatOrderWhatsAppMessage,
   formatShortDate,
   formatTime,
+  getDeliveryStatusBadgeClass,
+  getDeliveryStatusLabel,
+  getPaymentMethodLabel,
+  getPaymentStatusBadgeClass,
+  getPaymentStatusLabel,
   getStatusBadgeClass,
   getStatusLabel,
 } from '../../lib/utils';
@@ -92,6 +97,7 @@ export const OrdersView: React.FC = () => {
     orders,
     products,
     ingredients,
+    members,
     firebaseUser,
     profile,
     activeRole,
@@ -107,6 +113,11 @@ export const OrdersView: React.FC = () => {
 
   const currency = activeRestaurant?.currency || 'PKR';
   const canManagePayment = ['super_admin', 'owner', 'manager', 'cashier'].includes(activeRole);
+  const canAssignDelivery = ['super_admin', 'owner', 'manager'].includes(activeRole);
+  const activeRiders = useMemo(
+    () => members.filter((m) => m.role === 'delivery' && m.status === 'active'),
+    [members]
+  );
 
   const statusCounts = useMemo(() => {
     const counts: Record<string, number> = { all: orders.length };
@@ -493,9 +504,18 @@ export const OrdersView: React.FC = () => {
                 <p className="mt-0.5 text-xs text-[#5F627A]">
                   {liveSelected.customerPhone || 'No phone provided'}
                   {liveSelected.customerAddress ? ` · ${liveSelected.customerAddress}` : ''}
+                  {liveSelected.deliveryArea ? ` (${liveSelected.deliveryArea})` : ''}
                 </p>
+                {liveSelected.deliveryInstructions && (
+                  <p className="mt-1 rounded-lg bg-[#FEF7E0] px-2.5 py-1 text-[11px] font-medium text-[#9C6500]">
+                    Delivery note: {liveSelected.deliveryInstructions}
+                  </p>
+                )}
                 <p className="mt-1 text-[11px] font-medium text-[#5F627A] tabular-nums">
                   {formatShortDate(liveSelected.orderedAt)} · {formatTime(liveSelected.orderedAt)}
+                  {liveSelected.etaMinMinutes && liveSelected.etaMaxMinutes
+                    ? ` · ETA ${liveSelected.etaMinMinutes}–${liveSelected.etaMaxMinutes} min`
+                    : ''}
                 </p>
               </div>
               <span
@@ -505,6 +525,45 @@ export const OrdersView: React.FC = () => {
                 {getStatusLabel(liveSelected.status)}
               </span>
             </div>
+
+            {liveSelected.orderType === 'delivery' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#EAE9F4] bg-[#FAF9FE] px-4 py-3 text-xs">
+                <div>
+                  <span className="text-[#5F627A]">Delivery Status: </span>
+                  <span className={`ml-1 rounded-md px-2 py-0.5 text-[10px] font-bold ${getDeliveryStatusBadgeClass(liveSelected.deliveryStatus)}`}>
+                    {getDeliveryStatusLabel(liveSelected.deliveryStatus)}
+                  </span>
+                  {liveSelected.deliveryStaffName && (
+                    <span className="ml-2 font-semibold text-[#1B1B2F]">Rider: {liveSelected.deliveryStaffName}</span>
+                  )}
+                </div>
+                {canAssignDelivery && activeRiders.length > 0 && liveSelected.status !== 'completed' && liveSelected.status !== 'cancelled' && (
+                  <select
+                    value={liveSelected.deliveryStaffUid || ''}
+                    onChange={async (e) => {
+                      const rider = activeRiders.find((r) => r.uid === e.target.value);
+                      if (!rider || !firebaseUser) return;
+                      await assignDeliveryStaff({
+                        restaurantId: activeRestaurant.id,
+                        order: liveSelected,
+                        staffMember: rider,
+                        actorUid: firebaseUser.uid,
+                        actorName: profile?.displayName || firebaseUser.displayName || 'Manager',
+                      });
+                      toast(`Assigned to ${rider.displayName}.`, 'success');
+                    }}
+                    className="min-h-[34px] rounded-lg border border-[#EAE9F4] bg-white px-2.5 text-xs font-semibold"
+                  >
+                    <option value="">Assign rider...</option>
+                    {activeRiders.map((r) => (
+                      <option key={r.uid} value={r.uid}>
+                        {r.displayName}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            )}
 
             {/* Line Items */}
             <div className="divide-y divide-[#F2F1FA] rounded-2xl border border-[#EAE9F4] px-4">
@@ -566,17 +625,29 @@ export const OrdersView: React.FC = () => {
                   {formatCurrency(liveSelected.taxAmount, currency)}
                 </span>
               </div>
+              {liveSelected.orderType === 'delivery' && (
+                <div className="flex justify-between text-[#5F627A]">
+                  <span>Delivery Fee</span>
+                  <span className="font-mono font-bold tabular-nums">
+                    {(liveSelected.deliveryFee || 0) === 0 ? 'FREE' : formatCurrency(liveSelected.deliveryFee || 0, currency)}
+                  </span>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[#5F627A] pt-1">
+                <span>Payment: <strong className="text-[#1B1B2F]">{getPaymentMethodLabel(liveSelected.paymentMethod)}</strong></span>
+                {liveSelected.paymentReference && (
+                  <span className="font-mono text-[10px] bg-white border border-[#EAE9F4] rounded px-1.5 py-0.5">
+                    Ref: {liveSelected.paymentReference}
+                  </span>
+                )}
+              </div>
               <div className="flex items-center justify-between border-t border-[#EAE9F4] pt-2.5 text-sm font-extrabold text-[#1B1B2F]">
                 <span>
                   Total{' '}
                   <span
-                    className={`ml-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                      liveSelected.paymentStatus === 'paid'
-                        ? 'bg-[#E9F7EC] text-[#1F7A3E]'
-                        : 'bg-[#FEF7E0] text-[#9C6500]'
-                    }`}
+                    className={`ml-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase ${getPaymentStatusBadgeClass(liveSelected.paymentStatus)}`}
                   >
-                    {liveSelected.paymentStatus}
+                    {getPaymentStatusLabel(liveSelected.paymentStatus)}
                   </span>
                 </span>
                 <span className="font-mono tabular-nums">

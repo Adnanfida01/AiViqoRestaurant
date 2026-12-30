@@ -24,6 +24,7 @@ import {
   Settings,
   ShieldCheck,
   ShoppingBag,
+  Truck,
   Users,
   X,
 } from 'lucide-react';
@@ -36,10 +37,12 @@ import { KitchenView } from './components/kitchen/KitchenView';
 import { PublicMenuPage } from './components/qr/PublicMenuPage';
 import { BrandSplash } from './components/ui/BrandSplash';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
+import { Modal } from './components/ui/Modal';
 import { SectionFallback } from './components/ui/Skeleton';
 import { DEMO_RESTAURANT_SLUG } from './lib/demoSeed';
+import { acceptStaffInvitation, getStaffInvitationByToken } from './lib/restaurantService';
 import { getRoleLabel } from './lib/utils';
-import type { AppSection, UserRole } from './types/restaurant';
+import type { AppSection, StaffInvitation, UserRole } from './types/restaurant';
 
 // Lazy-load secondary views to trim initial bundle size
 const MenuManagementView = React.lazy(() =>
@@ -75,6 +78,9 @@ const SettingsView = React.lazy(() =>
 const SuperAdminView = React.lazy(() =>
   import('./components/admin/SuperAdminView').then((m) => ({ default: m.SuperAdminView }))
 );
+const DeliveryView = React.lazy(() =>
+  import('./components/delivery/DeliveryView').then((m) => ({ default: m.DeliveryView }))
+);
 
 interface NavItem {
   id: AppSection;
@@ -86,15 +92,16 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', group: 'Operations', icon: LayoutDashboard, roles: ['super_admin', 'owner', 'manager', 'cashier'] },
-  { id: 'pos', label: 'Point of Sale', group: 'Operations', icon: CreditCard, roles: ['super_admin', 'owner', 'manager', 'cashier'] },
-  { id: 'orders', label: 'Orders', group: 'Operations', icon: ShoppingBag, roles: ['super_admin', 'owner', 'manager', 'cashier', 'kitchen'] },
+  { id: 'pos', label: 'Point of Sale', group: 'Operations', icon: CreditCard, roles: ['super_admin', 'owner', 'manager', 'cashier', 'waiter'] },
+  { id: 'orders', label: 'Orders', group: 'Operations', icon: ShoppingBag, roles: ['super_admin', 'owner', 'manager', 'cashier', 'kitchen', 'waiter'] },
   { id: 'kitchen', label: 'Kitchen Display', group: 'Operations', icon: ChefHat, roles: ['super_admin', 'owner', 'manager', 'kitchen'] },
+  { id: 'delivery', label: 'Deliveries', group: 'Operations', icon: Truck, roles: ['super_admin', 'owner', 'manager', 'delivery'] },
   { id: 'menu', label: 'Menu Manager', group: 'Operations', icon: BookOpen, roles: ['super_admin', 'owner', 'manager'] },
   { id: 'qr_menu', label: 'QR Menu', group: 'Operations', icon: QrCode, roles: ['super_admin', 'owner', 'manager'] },
-  { id: 'inventory', label: 'Inventory', group: 'Growth', icon: Package, roles: ['super_admin', 'owner', 'manager'] },
+  { id: 'inventory', label: 'Inventory', group: 'Growth', icon: Package, roles: ['super_admin', 'owner', 'manager', 'inventory_manager'] },
   { id: 'expenses', label: 'Expenses', group: 'Growth', icon: Receipt, roles: ['super_admin', 'owner', 'manager'] },
   { id: 'reports', label: 'Reports', group: 'Growth', icon: BarChart3, roles: ['super_admin', 'owner', 'manager'] },
-  { id: 'reservations', label: 'Reservations', group: 'Growth', icon: CalendarDays, roles: ['super_admin', 'owner', 'manager', 'cashier'] },
+  { id: 'reservations', label: 'Reservations', group: 'Growth', icon: CalendarDays, roles: ['super_admin', 'owner', 'manager', 'cashier', 'waiter'] },
   { id: 'customers', label: 'Customers', group: 'Growth', icon: Users, roles: ['super_admin', 'owner', 'manager', 'cashier'] },
   { id: 'loyalty', label: 'Loyalty', group: 'Growth', icon: Gift, roles: ['super_admin', 'owner', 'manager'] },
   { id: 'staff', label: 'Staff & Roles', group: 'System', icon: ShieldCheck, roles: ['super_admin', 'owner', 'manager'] },
@@ -177,6 +184,7 @@ const MainShell: React.FC = () => {
     logout,
     resetDemoData,
     createFirstRestaurant,
+    refreshRestaurants,
     resendVerificationEmail,
     seeding,
     toast,
@@ -193,6 +201,63 @@ const MainShell: React.FC = () => {
   const [resendingVerify, setResendingVerify] = useState(false);
   const [checkingVerify, setCheckingVerify] = useState(false);
   const [verifyBannerDismissed, setVerifyBannerDismissed] = useState(false);
+
+  // Staff Invitation URL (?invite=<token>) handling
+  const [pendingInviteToken, setPendingInviteToken] = useState<string | null>(() => {
+    const sp = new URLSearchParams(window.location.search);
+    return sp.get('invite') || null;
+  });
+  const [pendingInvite, setPendingInvite] = useState<StaffInvitation | null>(null);
+  const [acceptingInvite, setAcceptingInvite] = useState(false);
+
+  useEffect(() => {
+    if (!pendingInviteToken) {
+      setPendingInvite(null);
+      return;
+    }
+    let active = true;
+    getStaffInvitationByToken(pendingInviteToken).then((inv) => {
+      if (active) setPendingInvite(inv);
+    });
+    return () => {
+      active = false;
+    };
+  }, [pendingInviteToken]);
+
+  const clearInviteParam = () => {
+    setPendingInviteToken(null);
+    setPendingInvite(null);
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      sp.delete('invite');
+      const next = sp.toString();
+      window.history.replaceState({}, '', next ? `/?${next}` : '/');
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleAcceptInvite = async () => {
+    if (!pendingInvite || !firebaseUser) return;
+    setAcceptingInvite(true);
+    try {
+      await acceptStaffInvitation({
+        invite: pendingInvite,
+        userUid: firebaseUser.uid,
+        userEmail: firebaseUser.email || '',
+        userDisplayName: profile?.displayName || firebaseUser.displayName || pendingInvite.displayName,
+      });
+      await refreshRestaurants();
+      setActiveRestaurantId(pendingInvite.restaurantId);
+      if (pendingInvite.role === 'delivery') setSection('delivery');
+      toast(`Welcome to ${pendingInvite.restaurantName}!`, 'success');
+      clearInviteParam();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not accept invitation.', 'error');
+    } finally {
+      setAcceptingInvite(false);
+    }
+  };
 
   // Session-once branded splash screen (never replays on dashboard refresh or internal nav)
   const [showSplash, setShowSplash] = useState<boolean>(() => {
@@ -838,6 +903,7 @@ const MainShell: React.FC = () => {
               {section === 'pos' && <PosView />}
               {section === 'orders' && <OrdersView />}
               {section === 'kitchen' && <KitchenView />}
+              {section === 'delivery' && <DeliveryView />}
               {section === 'menu' && <MenuManagementView />}
               {section === 'qr_menu' && <QrManagerView onOpenPublicMenu={openPublicMenu} />}
               {section === 'inventory' && <InventoryView />}
@@ -854,71 +920,129 @@ const MainShell: React.FC = () => {
         </main>
       </div>
 
-      {/* Floating Pure-White Bottom Navigation Pill Dock (Mobile/Tablet) — exact match to reference */}
-      <div className="pointer-events-none fixed bottom-4 inset-x-0 z-40 flex justify-center px-4 lg:hidden">
-        <nav className="pointer-events-auto flex h-[64px] w-full max-w-[390px] items-center justify-around rounded-full bg-white px-2 shadow-dock">
-          {dockQuickItems.slice(0, 2).map((item) => {
-            const Icon = item.icon;
-            const active = section === item.id;
-            const allowed = allowedNav.some((n) => n.id === item.id);
-            if (!allowed) return null;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => navigate(item.id)}
-                aria-label={item.label}
-                className={`flex h-11 w-11 items-center justify-center rounded-full transition-all ${
-                  active
-                    ? isMintSection
-                      ? 'bg-[#C8F3B9] text-[#1F7A3E]'
-                      : 'bg-[#CFC9FC] text-[#4E46C6]'
-                    : 'text-[#1B1B2F] hover:bg-[#F5F4FC]'
-                }`}
-              >
-                <Icon className="h-5 w-5" />
-              </button>
-            );
-          })}
+      {/* Floating Pure-White Bottom Navigation Pill Dock (Mobile/Tablet) */}
+      {(() => {
+        const canAccessPos = allowedNav.some((n) => n.id === 'pos');
+        const visibleDockLeft = dockQuickItems.slice(0, 2).filter((item) => allowedNav.some((n) => n.id === item.id));
+        const visibleDockRight = dockQuickItems.slice(2, 4).filter((item) => allowedNav.some((n) => n.id === item.id));
+        if (!canAccessPos && visibleDockLeft.length + visibleDockRight.length === 0) {
+          return null;
+        }
+        return (
+          <div className="pointer-events-none fixed bottom-4 inset-x-0 z-40 flex justify-center px-4 lg:hidden">
+            <nav className="pointer-events-auto flex h-[64px] w-full max-w-[390px] items-center justify-around rounded-full bg-white px-2 shadow-dock">
+              {visibleDockLeft.map((item) => {
+                const Icon = item.icon;
+                const active = section === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => navigate(item.id)}
+                    aria-label={item.label}
+                    className={`flex h-11 w-11 items-center justify-center rounded-full transition-all ${
+                      active
+                        ? isMintSection
+                          ? 'bg-[#C8F3B9] text-[#1F7A3E]'
+                          : 'bg-[#CFC9FC] text-[#4E46C6]'
+                        : 'text-[#1B1B2F] hover:bg-[#F5F4FC]'
+                    }`}
+                  >
+                    <Icon className="h-5 w-5" />
+                  </button>
+                );
+              })}
 
-          {/* Iconic Elevated Rose-Pink '+' FAB matching all 3 reference screens */}
-          <button
-            type="button"
-            onClick={() => navigate('pos')}
-            aria-label="New Order (Point of Sale)"
-            className="-mt-7 flex h-[58px] w-[58px] shrink-0 items-center justify-center rounded-full bg-[#EE6C9C] text-white shadow-dock ring-4 ring-white transition-transform active:scale-95 hover:bg-[#E1588B]"
-          >
-            <Plus className="h-7 w-7 stroke-[2.2]" />
-          </button>
+              {/* Iconic Elevated Rose-Pink '+' FAB (only for roles with POS access) */}
+              {canAccessPos && (
+                <button
+                  type="button"
+                  onClick={() => navigate('pos')}
+                  aria-label="New Order (Point of Sale)"
+                  className="-mt-7 flex h-[58px] w-[58px] shrink-0 items-center justify-center rounded-full bg-[#EE6C9C] text-white shadow-dock ring-4 ring-white transition-transform active:scale-95 hover:bg-[#E1588B]"
+                >
+                  <Plus className="h-7 w-7 stroke-[2.2]" />
+                </button>
+              )}
 
-          {dockQuickItems.slice(2, 4).map((item) => {
-            const Icon = item.icon;
-            const active = section === item.id;
-            const allowed = allowedNav.some((n) => n.id === item.id);
-            if (!allowed) return null;
-            return (
+              {visibleDockRight.map((item) => {
+                const Icon = item.icon;
+                const active = section === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => navigate(item.id)}
+                    aria-label={item.label}
+                    className={`relative flex h-11 w-11 items-center justify-center rounded-full transition-all ${
+                      active
+                        ? isMintSection
+                          ? 'bg-[#C8F3B9] text-[#1F7A3E]'
+                          : 'bg-[#CFC9FC] text-[#4E46C6]'
+                        : 'text-[#1B1B2F] hover:bg-[#F5F4FC]'
+                    }`}
+                  >
+                    <Icon className="h-5 w-5" />
+                    {item.id === 'kitchen' && pendingKitchenCount > 0 && (
+                      <span className="absolute right-1.5 top-1.5 h-2.5 w-2.5 rounded-full bg-[#E87A2A] ring-2 ring-white" />
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+        );
+      })()}
+
+      <Modal
+        open={Boolean(pendingInviteToken && pendingInvite && firebaseUser)}
+        onClose={clearInviteParam}
+        title="Team Invitation"
+        subtitle={`Join ${pendingInvite?.restaurantName || 'restaurant'}`}
+      >
+        {pendingInvite && (
+          <div className="space-y-4">
+            <div className="rounded-2xl bg-[#F5F4FC] p-4 text-xs space-y-1.5">
+              <p className="text-[#5F627A]">
+                You&apos;ve been invited to join <strong className="text-[#1B1B2F]">{pendingInvite.restaurantName}</strong> as{' '}
+                <strong className="text-[#4E46C6]">{getRoleLabel(pendingInvite.role)}</strong>.
+              </p>
+              <p className="text-[#5F627A]">
+                Bound to email: <span className="font-mono font-bold text-[#1B1B2F]">{pendingInvite.invitedEmail}</span>
+              </p>
+              <p className="text-[#5F627A]">
+                Signed in as: <span className="font-mono font-bold text-[#1B1B2F]">{firebaseUser.email}</span>
+              </p>
+            </div>
+            {firebaseUser.email?.toLowerCase() !== pendingInvite.invitedEmail.toLowerCase() && (
+              <p className="rounded-xl bg-[#FDECEC] px-3 py-2 text-xs font-semibold text-[#B42318]">
+                Please sign out and sign in with {pendingInvite.invitedEmail} to accept this invitation.
+              </p>
+            )}
+            <div className="flex gap-2">
               <button
-                key={item.id}
                 type="button"
-                onClick={() => navigate(item.id)}
-                aria-label={item.label}
-                className={`relative flex h-11 w-11 items-center justify-center rounded-full transition-all ${
-                  active
-                    ? isMintSection
-                      ? 'bg-[#C8F3B9] text-[#1F7A3E]'
-                      : 'bg-[#CFC9FC] text-[#4E46C6]'
-                    : 'text-[#1B1B2F] hover:bg-[#F5F4FC]'
-                }`}
+                disabled={
+                  acceptingInvite ||
+                  pendingInvite.status !== 'pending' ||
+                  firebaseUser.email?.toLowerCase() !== pendingInvite.invitedEmail.toLowerCase()
+                }
+                onClick={handleAcceptInvite}
+                className="btn-press min-h-[44px] flex-1 rounded-2xl bg-[#7E75E6] text-xs font-bold text-white disabled:opacity-50"
               >
-                <Icon className="h-5 w-5" />
-                {item.id === 'kitchen' && pendingKitchenCount > 0 && (
-                  <span className="absolute right-1.5 top-1.5 h-2.5 w-2.5 rounded-full bg-[#E87A2A] ring-2 ring-white" />
-                )}
+                {acceptingInvite ? 'Joining Team...' : 'Accept Invitation'}
               </button>
-            );
-          })}
-        </nav>
-      </div>
+              <button
+                type="button"
+                onClick={clearInviteParam}
+                className="min-h-[44px] rounded-2xl border border-[#EAE8F5] px-4 text-xs font-bold text-[#5F627A]"
+              >
+                Decline
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       <ToastShelf />
       {showSplash && <BrandSplash fading={splashFading} label="Welcome to AiViQo" />}

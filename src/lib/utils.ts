@@ -1,4 +1,14 @@
-import type { Order, OrderStatus, UserRole } from '../types/restaurant';
+import type {
+  DeliverySettings,
+  DeliveryStatus,
+  MenuProduct,
+  Order,
+  OrderStatus,
+  OrderType,
+  PaymentMethod,
+  PaymentStatus,
+  UserRole,
+} from '../types/restaurant';
 
 export function formatCurrency(amount: number, currency = 'PKR'): string {
   const safe = Number.isFinite(amount) ? amount : 0;
@@ -85,6 +95,77 @@ export function getStatusBadgeClass(status: OrderStatus): string {
   }
 }
 
+export function getDeliveryStatusLabel(status?: DeliveryStatus): string {
+  if (!status) return 'Not Assigned';
+  const map: Record<DeliveryStatus, string> = {
+    awaiting_assignment: 'Awaiting Rider',
+    assigned: 'Assigned',
+    picked_up: 'Picked Up',
+    out_for_delivery: 'Out for Delivery',
+    delivered: 'Delivered',
+    failed_delivery: 'Failed Delivery',
+    cancelled: 'Cancelled',
+  };
+  return map[status] ?? status;
+}
+
+export function getDeliveryStatusBadgeClass(status?: DeliveryStatus): string {
+  switch (status) {
+    case 'awaiting_assignment':
+      return 'bg-[#FEF7E0] text-[#9C6500]';
+    case 'assigned':
+      return 'bg-[#EAE7FD] text-[#4E46C6]';
+    case 'picked_up':
+      return 'bg-[#E0F2FE] text-[#0369A1]';
+    case 'out_for_delivery':
+      return 'bg-[#FCEEF4] text-[#B83268]';
+    case 'delivered':
+      return 'bg-[#E9F7EC] text-[#166534]';
+    case 'failed_delivery':
+    case 'cancelled':
+      return 'bg-[#FDECEC] text-[#B42318]';
+    default:
+      return 'bg-slate-100 text-slate-700';
+  }
+}
+
+export function getPaymentMethodLabel(method?: PaymentMethod): string {
+  if (!method) return 'Not Selected';
+  const map: Record<PaymentMethod, string> = {
+    cash: 'Cash',
+    card: 'Debit / Credit Card',
+    online: 'Online Payment',
+    easypaisa: 'EasyPaisa',
+    jazzcash: 'JazzCash',
+    bank: 'Bank Transfer',
+  };
+  return map[method] ?? method;
+}
+
+export function getPaymentStatusLabel(status: PaymentStatus): string {
+  const map: Record<PaymentStatus, string> = {
+    unpaid: 'Pending / Unpaid',
+    paid: 'Paid',
+    failed: 'Failed',
+    refunded: 'Refunded',
+  };
+  return map[status] ?? status;
+}
+
+export function getPaymentStatusBadgeClass(status: PaymentStatus): string {
+  switch (status) {
+    case 'paid':
+      return 'bg-[#E9F7EC] text-[#166534]';
+    case 'failed':
+      return 'bg-[#FDECEC] text-[#B42318]';
+    case 'refunded':
+      return 'bg-[#EAE7FD] text-[#4E46C6]';
+    case 'unpaid':
+    default:
+      return 'bg-[#FEF7E0] text-[#9C6500]';
+  }
+}
+
 export function getRoleLabel(role: UserRole): string {
   const labels: Record<UserRole, string> = {
     super_admin: 'Platform Super Admin',
@@ -92,6 +173,9 @@ export function getRoleLabel(role: UserRole): string {
     manager: 'Restaurant Manager',
     cashier: 'Cashier',
     kitchen: 'Kitchen Staff',
+    waiter: 'Waiter / Server',
+    inventory_manager: 'Inventory Manager',
+    delivery: 'Delivery Rider',
   };
   return labels[role] ?? role;
 }
@@ -116,6 +200,7 @@ export function formatOrderWhatsAppMessage(order: Order, restaurantName: string,
     `Subtotal: ${formatCurrency(order.subtotal, currency)}`,
     ...(order.discountAmount ? [`Discount: -${formatCurrency(order.discountAmount, currency)}`] : []),
     `Tax: ${formatCurrency(order.taxAmount, currency)}`,
+    ...(order.deliveryFee ? [`Delivery Fee: ${formatCurrency(order.deliveryFee, currency)}`] : []),
     `*Total: ${formatCurrency(order.total, currency)}*`,
   ];
   return lines.join('\n');
@@ -141,10 +226,54 @@ export function exportToCsv(filename: string, headers: string[], rows: (string |
   URL.revokeObjectURL(url);
 }
 
+export function calculateDeliveryFee(
+  orderType: OrderType,
+  subtotalAfterDiscount: number,
+  settings?: DeliverySettings
+): number {
+  if (orderType !== 'delivery') return 0;
+  if (!settings || settings.deliveryEnabled === false) return 0;
+  const threshold = Math.max(0, Number(settings.freeDeliveryThreshold || 0));
+  if (threshold > 0 && subtotalAfterDiscount >= threshold) return 0;
+  return Math.max(0, Math.round(Number(settings.fixedFee || 0)));
+}
+
+export function calculateOrderEta(
+  items: { productId: string; qty: number }[],
+  productsCatalog: Pick<MenuProduct, 'id' | 'prepTimeMin'>[],
+  orderType: OrderType,
+  settings?: DeliverySettings
+): { minMinutes: number; maxMinutes: number; label: string } {
+  let maxItemPrep = 0;
+  let totalItems = 0;
+  for (const item of items) {
+    const p = productsCatalog.find((x) => x.id === item.productId);
+    const prep = Math.max(5, Number(p?.prepTimeMin || 15));
+    if (prep > maxItemPrep) maxItemPrep = prep;
+    totalItems += Math.max(1, item.qty);
+  }
+  const basePrep = maxItemPrep > 0 ? maxItemPrep : 15;
+  const itemBuffer = totalItems > 4 ? Math.min(15, (totalItems - 4) * 2) : 0;
+  const workloadBuffer = Math.max(0, Number(settings?.prepWorkloadBufferMin ?? 5));
+  const prepMin = basePrep + workloadBuffer;
+  const prepMax = basePrep + workloadBuffer + itemBuffer + 10;
+
+  if (orderType === 'delivery') {
+    const delMin = Math.max(10, Number(settings?.deliveryEtaMin ?? 20));
+    const delMax = Math.max(delMin + 5, Number(settings?.deliveryEtaMax ?? 35));
+    const minMinutes = Math.round(prepMin + delMin);
+    const maxMinutes = Math.round(prepMax + delMax);
+    return { minMinutes, maxMinutes, label: `${minMinutes}–${maxMinutes} min` };
+  }
+
+  return { minMinutes: Math.round(prepMin), maxMinutes: Math.round(prepMax), label: `${Math.round(prepMin)}–${Math.round(prepMax)} min` };
+}
+
 export function calculateOrderTotals(
   items: { unitPrice: number; variantDelta?: number; addons?: { price: number }[]; qty: number }[],
   discountAmount: number,
-  taxRate: number
+  taxRate: number,
+  deliveryFee = 0
 ) {
   const subtotal = items.reduce((sum, item) => {
     const addonSum = (item.addons || []).reduce((a, b) => a + b.price, 0);
@@ -154,8 +283,15 @@ export function calculateOrderTotals(
   const safeDiscount = Math.min(Math.max(0, discountAmount), subtotal);
   const taxable = Math.max(0, subtotal - safeDiscount);
   const taxAmount = Math.round((taxable * Math.max(0, taxRate)) / 100);
-  const total = Math.round(taxable + taxAmount);
-  return { subtotal: Math.round(subtotal), discountAmount: Math.round(safeDiscount), taxAmount, total };
+  const safeDeliveryFee = Math.max(0, Math.round(deliveryFee));
+  const total = Math.round(taxable + taxAmount + safeDeliveryFee);
+  return {
+    subtotal: Math.round(subtotal),
+    discountAmount: Math.round(safeDiscount),
+    taxAmount,
+    deliveryFee: safeDeliveryFee,
+    total,
+  };
 }
 
 export function parseTimeToMinutes(hhmm: string): number {

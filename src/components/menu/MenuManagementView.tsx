@@ -1,12 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { Bookmark, Clock, Edit2, Flame, Plus, Search, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Bookmark, Clock, Edit2, Flame, Plus, Search, Trash2 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { db } from '../../lib/firebase';
 import { deleteSubdoc, syncPublicMenu } from '../../lib/restaurantService';
 import { formatCurrency, makeId } from '../../lib/utils';
-import type { MenuCategory, MenuProduct, RecipeItem } from '../../types/restaurant';
+import type { MenuCategory, MenuProduct, ProductAddon, ProductVariant, RecipeItem } from '../../types/restaurant';
 import { DishDetailModal } from './DishDetailModal';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { FoodImage } from '../ui/FoodImage';
 import { Modal } from '../ui/Modal';
 
@@ -36,7 +37,10 @@ export const MenuManagementView: React.FC = () => {
   const [pImg, setPImg] = useState('');
   const [pAvail, setPAvail] = useState(true);
   const [pCalories, setPCalories] = useState(420);
+  const [pVariants, setPVariants] = useState<ProductVariant[]>([]);
+  const [pAddons, setPAddons] = useState<ProductAddon[]>([]);
   const [pRecipe, setPRecipe] = useState<RecipeItem[]>([]);
+  const [deleteCatTarget, setDeleteCatTarget] = useState<MenuCategory | null>(null);
   const [busy, setBusy] = useState(false);
 
   const sortedCats = useMemo(() => [...categories].sort((a, b) => a.sortOrder - b.sortOrder), [categories]);
@@ -123,6 +127,8 @@ export const MenuManagementView: React.FC = () => {
     setPImg('');
     setPAvail(true);
     setPCalories(420);
+    setPVariants([]);
+    setPAddons([]);
     setPRecipe([]);
     setProdModalOpen(true);
   };
@@ -138,6 +144,8 @@ export const MenuManagementView: React.FC = () => {
     setPImg(p.imageUrl || '');
     setPAvail(p.available);
     setPCalories(p.calories ?? 420);
+    setPVariants(p.variants || []);
+    setPAddons(p.addons || []);
     setPRecipe(p.recipe || []);
     setProdModalOpen(true);
   };
@@ -156,6 +164,14 @@ export const MenuManagementView: React.FC = () => {
     try {
       const id = editProd?.id || makeId('prod');
       const ref = doc(db, 'restaurants', activeRestaurant.id, 'products', id);
+      const cleanVariants = pVariants
+        .filter((v) => v.name.trim())
+        .slice(0, 10)
+        .map((v) => ({ id: v.id || makeId('var'), name: v.name.trim().slice(0, 60), priceDelta: Number(v.priceDelta) || 0 }));
+      const cleanAddons = pAddons
+        .filter((a) => a.name.trim())
+        .slice(0, 10)
+        .map((a) => ({ id: a.id || makeId('add'), name: a.name.trim().slice(0, 60), price: Math.max(0, Number(a.price) || 0) }));
       const common = {
         categoryId: pCat,
         name: pName.trim(),
@@ -166,6 +182,8 @@ export const MenuManagementView: React.FC = () => {
         available: pAvail,
         prepTimeMin: Number(pPrep) || 15,
         calories: Number(pCalories) || 0,
+        variants: cleanVariants,
+        addons: cleanAddons,
         recipe: pRecipe.filter((r) => r.ingredientId && r.qty > 0),
         sortOrder: editProd?.sortOrder ?? products.length + 1,
         updatedAt: serverTimestamp(),
@@ -178,8 +196,6 @@ export const MenuManagementView: React.FC = () => {
           id,
           restaurantId: activeRestaurant.id,
           servings: 1,
-          variants: [],
-          addons: [],
           isDemo: false,
           createdAt: serverTimestamp(),
         });
@@ -192,6 +208,30 @@ export const MenuManagementView: React.FC = () => {
       toast('Could not save dish.', 'error');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const reorderCategory = async (cat: MenuCategory, direction: 'up' | 'down') => {
+    if (!activeRestaurant) return;
+    const idx = sortedCats.findIndex((c) => c.id === cat.id);
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= sortedCats.length) return;
+    const other = sortedCats[swapIdx];
+    try {
+      await Promise.all([
+        updateDoc(doc(db, 'restaurants', activeRestaurant.id, 'categories', cat.id), {
+          sortOrder: other.sortOrder === cat.sortOrder ? (direction === 'up' ? cat.sortOrder - 1 : cat.sortOrder + 1) : other.sortOrder,
+          updatedAt: serverTimestamp(),
+        }),
+        updateDoc(doc(db, 'restaurants', activeRestaurant.id, 'categories', other.id), {
+          sortOrder: cat.sortOrder,
+          updatedAt: serverTimestamp(),
+        }),
+      ]);
+      await syncPublicMenu(activeRestaurant.id);
+      toast('Category order updated.', 'success');
+    } catch {
+      toast('Could not reorder categories.', 'error');
     }
   };
 
@@ -362,7 +402,10 @@ export const MenuManagementView: React.FC = () => {
                         <div className="min-w-0">
                           <p className="truncate font-display text-sm font-extrabold text-[#1B1B2F]">{p.name}</p>
                           <p className="text-[11px] text-[#5F627A]">
-                            {cat?.name || 'Uncategorized'} · {p.recipe?.length || 0} recipe items
+                            {cat?.name || 'Uncategorized'}
+                            {(p.variants?.length || 0) > 0 ? ` · ${p.variants!.length} opts` : ''}
+                            {(p.addons?.length || 0) > 0 ? ` · ${p.addons!.length} add-ons` : ''}
+                            {` · ${p.recipe?.length || 0} recipe`}
                           </p>
                         </div>
                         <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#FDEED4] px-2.5 py-1 font-mono text-[11px] font-extrabold text-[#8A4B08] tabular-nums">
@@ -423,22 +466,54 @@ export const MenuManagementView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#EFEFF7]">
-                {sortedCats.map((c) => (
+                {sortedCats.map((c, idx) => (
                   <tr key={c.id} className="hover:bg-white/80">
-                    <td className="px-6 py-3.5 font-mono text-xs tabular-nums">{c.sortOrder}</td>
+                    <td className="px-6 py-3.5">
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="font-mono text-xs tabular-nums w-5">{c.sortOrder}</span>
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => reorderCategory(c, 'up')}
+                          aria-label="Move category up"
+                          className="flex h-7 w-7 items-center justify-center rounded-lg bg-white text-[#5F627A] hover:bg-[#EAE7FD] disabled:opacity-30"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === sortedCats.length - 1}
+                          onClick={() => reorderCategory(c, 'down')}
+                          aria-label="Move category down"
+                          className="flex h-7 w-7 items-center justify-center rounded-lg bg-white text-[#5F627A] hover:bg-[#EAE7FD] disabled:opacity-30"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </td>
                     <td className="px-4 py-3.5 font-bold text-[#1B1B2F]">{c.name}</td>
                     <td className="px-4 py-3.5 font-medium text-[#7E75E6]">{c.nameUr || '—'}</td>
                     <td className="px-4 py-3.5 font-mono text-xs tabular-nums">
                       {products.filter((p) => p.categoryId === c.id).length}
                     </td>
                     <td className="px-6 py-3.5 text-right">
-                      <button
-                        type="button"
-                        onClick={() => openEditCat(c)}
-                        className="rounded-full bg-[#EAE7FD] px-4 py-1.5 text-xs font-bold text-[#4E46C6] hover:bg-[#DCD8FC]"
-                      >
-                        Edit
-                      </button>
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openEditCat(c)}
+                          className="rounded-full bg-[#EAE7FD] px-4 py-1.5 text-xs font-bold text-[#4E46C6] hover:bg-[#DCD8FC]"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteCatTarget(c)}
+                          aria-label="Delete category"
+                          className="flex h-8 w-8 items-center justify-center rounded-full bg-[#FAEBF2] text-[#B42318] hover:bg-[#F5D6E4]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -608,6 +683,112 @@ export const MenuManagementView: React.FC = () => {
             </label>
           </div>
 
+          {/* Reusable Product Variations (sizes, drink flavors, styles, etc.) */}
+          <div className="rounded-2xl bg-[#F5F4FC] p-4 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-xs font-bold text-[#1B1B2F]">Options / Variants (up to 10)</p>
+                <p className="text-[10px] text-[#5F627A]">e.g. Small / Medium / Large, Coca-Cola / Pepsi / Sprite, Mild / Spicy</p>
+              </div>
+              <button
+                type="button"
+                disabled={pVariants.length >= 10}
+                onClick={() => setPVariants((prev) => [...prev, { id: makeId('var'), name: '', priceDelta: 0 }])}
+                className="text-xs font-bold text-[#7E75E6] hover:underline disabled:opacity-40 shrink-0"
+              >
+                + Add Option
+              </button>
+            </div>
+            {pVariants.length === 0 ? (
+              <p className="text-[11px] text-[#5F627A]">No options configured — base price applies.</p>
+            ) : (
+              pVariants.map((v, i) => (
+                <div key={v.id || i} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={v.name}
+                    placeholder="Option name (e.g. Large / Pepsi)"
+                    onChange={(e) =>
+                      setPVariants((prev) => prev.map((x, idx) => (idx === i ? { ...x, name: e.target.value } : x)))
+                    }
+                    className="min-h-[36px] flex-1 rounded-xl border border-[#EAE8F5] bg-white px-2.5 text-xs"
+                  />
+                  <input
+                    type="number"
+                    value={v.priceDelta}
+                    placeholder="+/-"
+                    title="Price difference relative to base price"
+                    onChange={(e) =>
+                      setPVariants((prev) => prev.map((x, idx) => (idx === i ? { ...x, priceDelta: Number(e.target.value) } : x)))
+                    }
+                    className="min-h-[36px] w-24 rounded-xl border border-[#EAE8F5] bg-white px-2 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setPVariants((prev) => prev.filter((_, idx) => idx !== i))}
+                    className="text-[#B42318]"
+                    aria-label="Remove option"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Reusable Add-ons / Extras */}
+          <div className="rounded-2xl bg-[#EEF9EA] p-4 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-xs font-bold text-[#1F7A3E]">Add-ons &amp; Extras (up to 10)</p>
+                <p className="text-[10px] text-[#1B4332]/70">e.g. Extra Ice, No Ice, Lemon Slice, Extra Cheese, Garlic Dip</p>
+              </div>
+              <button
+                type="button"
+                disabled={pAddons.length >= 10}
+                onClick={() => setPAddons((prev) => [...prev, { id: makeId('add'), name: '', price: 0 }])}
+                className="text-xs font-bold text-[#1F7A3E] hover:underline disabled:opacity-40 shrink-0"
+              >
+                + Add Extra
+              </button>
+            </div>
+            {pAddons.length === 0 ? (
+              <p className="text-[11px] text-[#1B4332]/70">No add-ons configured — optional.</p>
+            ) : (
+              pAddons.map((a, i) => (
+                <div key={a.id || i} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={a.name}
+                    placeholder="Add-on name (e.g. Extra Ice / Lemon)"
+                    onChange={(e) =>
+                      setPAddons((prev) => prev.map((x, idx) => (idx === i ? { ...x, name: e.target.value } : x)))
+                    }
+                    className="min-h-[36px] flex-1 rounded-xl border border-[#C8F3B9] bg-white px-2.5 text-xs"
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    value={a.price}
+                    placeholder="Price"
+                    onChange={(e) =>
+                      setPAddons((prev) => prev.map((x, idx) => (idx === i ? { ...x, price: Number(e.target.value) } : x)))
+                    }
+                    className="min-h-[36px] w-24 rounded-xl border border-[#C8F3B9] bg-white px-2 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setPAddons((prev) => prev.filter((_, idx) => idx !== i))}
+                    className="text-[#B42318]"
+                    aria-label="Remove add-on"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+
           {/* Recipe linking */}
           <div className="rounded-2xl bg-[#F5F4FC] p-4 space-y-2.5">
             <div className="flex items-center justify-between">
@@ -683,6 +864,28 @@ export const MenuManagementView: React.FC = () => {
           </button>
         </form>
       </Modal>
+
+      <ConfirmDialog
+        open={Boolean(deleteCatTarget)}
+        onClose={() => setDeleteCatTarget(null)}
+        onConfirm={async () => {
+          if (!activeRestaurant || !deleteCatTarget) return;
+          const id = deleteCatTarget.id;
+          const name = deleteCatTarget.name;
+          setDeleteCatTarget(null);
+          await deleteSubdoc(activeRestaurant.id, 'categories', id);
+          await syncPublicMenu(activeRestaurant.id);
+          toast(`Category "${name}" deleted.`, 'info');
+        }}
+        title={`Delete "${deleteCatTarget?.name || ''}"?`}
+        description={
+          deleteCatTarget && products.some((p) => p.categoryId === deleteCatTarget.id)
+            ? `This category still has ${products.filter((p) => p.categoryId === deleteCatTarget.id).length} items. Move or reassign them after deleting so they remain visible on the QR menu.`
+            : 'This category will be removed from your menu and QR catalog.'
+        }
+        confirmLabel="Delete Category"
+        tone="danger"
+      />
     </div>
   );
 };

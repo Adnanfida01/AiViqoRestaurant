@@ -16,14 +16,18 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
+  calculateDeliveryFee,
+  calculateOrderEta,
   calculateOrderTotals,
   makeId,
   reservationsOverlap,
 } from './utils';
 import type {
+  DeliveryStatus,
   DiningTable,
   Expense,
   Ingredient,
+  InvitableRole,
   MenuCategory,
   MenuProduct,
   Order,
@@ -38,6 +42,8 @@ import type {
   Reservation,
   ReservationStatus,
   Restaurant,
+  RestaurantMember,
+  StaffInvitation,
   StockMovementType,
   SubscriptionPlan,
   TenantRole,
@@ -173,6 +179,8 @@ export async function syncPublicMenu(restaurantId: string): Promise<void> {
       taxRate: r.taxRate ?? 0,
       ...(r.operatingHours ? { operatingHours: r.operatingHours } : {}),
       onlineOrderingEnabled: r.onlineOrderingEnabled ?? true,
+      ...(r.paymentSettings ? { paymentSettings: r.paymentSettings } : {}),
+      ...(r.deliverySettings ? { deliverySettings: r.deliverySettings } : {}),
       categories,
       products,
       tables,
@@ -194,10 +202,13 @@ export async function createRestaurantOrder(params: {
   customerName?: string;
   customerPhone?: string;
   customerAddress?: string;
+  deliveryArea?: string;
+  deliveryInstructions?: string;
   items: OrderItemSnapshot[];
   discountAmount?: number;
   discountReason?: string;
   paymentMethod?: PaymentMethod;
+  paymentReference?: string;
   paymentStatus?: PaymentStatus;
   notes?: string;
   loyaltyPointsToRedeem?: number;
@@ -246,11 +257,25 @@ export async function createRestaurantOrder(params: {
   const redeemPts = Math.max(0, Math.round(params.loyaltyPointsToRedeem || 0));
   const redeemValue = redeemPts * (params.restaurant.loyaltyRedeemValue ?? 2);
   const totalDiscount = Math.max(0, Math.round((params.discountAmount || 0) + redeemValue));
-  const math = calculateOrderTotals(verifiedItems, totalDiscount, taxRate);
+  const rawSubtotal = verifiedItems.reduce((sum, i) => sum + i.lineTotal, 0);
+  const deliveryFee = calculateDeliveryFee(
+    params.orderType,
+    Math.max(0, rawSubtotal - totalDiscount),
+    params.restaurant.deliverySettings
+  );
+  const math = calculateOrderTotals(verifiedItems, totalDiscount, taxRate, deliveryFee);
+  const eta = calculateOrderEta(
+    verifiedItems,
+    params.productsCatalog,
+    params.orderType,
+    params.restaurant.deliverySettings
+  );
 
   const orderedAt = new Date().toISOString();
   const isPaid = params.source === 'pos' && params.paymentStatus === 'paid';
   const initialStatus: OrderStatus = params.source === 'qr_menu' ? 'pending' : isPaid ? 'confirmed' : 'pending';
+  const initialDeliveryStatus: DeliveryStatus | undefined =
+    params.orderType === 'delivery' ? 'awaiting_assignment' : undefined;
   const history: OrderHistoryEvent[] = [
     {
       status: initialStatus,
@@ -271,9 +296,12 @@ export async function createRestaurantOrder(params: {
     discountAmount: math.discountAmount,
     taxRate,
     taxAmount: math.taxAmount,
+    deliveryFee: math.deliveryFee,
     total: math.total,
     paymentStatus: params.source === 'qr_menu' ? 'unpaid' : params.paymentStatus || 'unpaid',
     status: initialStatus,
+    etaMinMinutes: eta.minMinutes,
+    etaMaxMinutes: eta.maxMinutes,
     inventoryDeducted: false,
     loyaltyPointsAwarded: false,
     loyaltyPointsRedeemed: redeemPts,
@@ -286,14 +314,18 @@ export async function createRestaurantOrder(params: {
 
   const trackingToken = params.source === 'qr_menu' ? generateTrackingToken() : undefined;
   if (trackingToken) orderDoc.trackingToken = trackingToken;
+  if (initialDeliveryStatus) orderDoc.deliveryStatus = initialDeliveryStatus;
   if (params.tableId) orderDoc.tableId = params.tableId;
   if (params.tableCode) orderDoc.tableCode = params.tableCode;
   if (params.customerId) orderDoc.customerId = params.customerId;
   if (params.customerName) orderDoc.customerName = params.customerName.slice(0, 120);
   if (params.customerPhone) orderDoc.customerPhone = params.customerPhone.slice(0, 40);
   if (params.customerAddress) orderDoc.customerAddress = params.customerAddress.slice(0, 290);
+  if (params.deliveryArea) orderDoc.deliveryArea = params.deliveryArea.slice(0, 120);
+  if (params.deliveryInstructions) orderDoc.deliveryInstructions = params.deliveryInstructions.slice(0, 290);
   if (params.discountReason) orderDoc.discountReason = params.discountReason.slice(0, 120);
   if (params.paymentMethod) orderDoc.paymentMethod = params.paymentMethod;
+  if (params.paymentReference) orderDoc.paymentReference = params.paymentReference.slice(0, 120);
   if (params.notes) orderDoc.notes = params.notes.slice(0, 390);
   if (params.actorUid) orderDoc.createdByUid = params.actorUid;
 
@@ -314,16 +346,21 @@ export async function createRestaurantOrder(params: {
         discountAmount: math.discountAmount,
         taxRate,
         taxAmount: math.taxAmount,
+        deliveryFee: math.deliveryFee,
         total: math.total,
         paymentStatus: 'unpaid',
         status: 'pending',
+        etaMinMinutes: eta.minMinutes,
+        etaMaxMinutes: eta.maxMinutes,
         orderedAt,
         history,
         updatedAt: serverTimestamp(),
       };
+      if (initialDeliveryStatus) trackingDoc.deliveryStatus = initialDeliveryStatus;
       if (params.restaurant.phone) trackingDoc.restaurantPhone = params.restaurant.phone.slice(0, 40);
       if (params.tableCode) trackingDoc.tableCode = params.tableCode.slice(0, 30);
       if (params.paymentMethod) trackingDoc.paymentMethod = params.paymentMethod;
+      if (params.paymentReference) trackingDoc.paymentReference = params.paymentReference.slice(0, 120);
       if (params.notes) trackingDoc.notes = params.notes.slice(0, 390);
 
       const batch = writeBatch(db);
@@ -779,10 +816,15 @@ export async function inviteRestaurantStaff(params: {
   email: string;
   displayName: string;
   role: TenantRole;
+  permissions?: string[];
+  phone?: string;
+  vehicleType?: string;
+  vehicleRegNo?: string;
+  deliveryZones?: string;
 }) {
   const uid = makeId('staff');
   try {
-    await setDoc(doc(db, 'restaurants', params.restaurantId, 'members', uid), {
+    const payload: Record<string, unknown> = {
       uid,
       email: params.email.trim().toLowerCase(),
       displayName: params.displayName.trim(),
@@ -791,9 +833,327 @@ export async function inviteRestaurantStaff(params: {
       restaurantId: params.restaurantId,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (params.permissions?.length) payload.permissions = params.permissions;
+    if (params.phone?.trim()) payload.phone = params.phone.trim().slice(0, 40);
+    if (params.vehicleType?.trim()) payload.vehicleType = params.vehicleType.trim().slice(0, 60);
+    if (params.vehicleRegNo?.trim()) payload.vehicleRegNo = params.vehicleRegNo.trim().slice(0, 40);
+    if (params.deliveryZones?.trim()) payload.deliveryZones = params.deliveryZones.trim().slice(0, 240);
+    await setDoc(doc(db, 'restaurants', params.restaurantId, 'members', uid), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `restaurants/${params.restaurantId}/members/${uid}`);
+  }
+}
+
+export async function createStaffInvitation(params: {
+  restaurantId: string;
+  restaurantName: string;
+  invitedEmail: string;
+  displayName: string;
+  role: InvitableRole;
+  permissions?: string[];
+  phone?: string;
+  vehicleType?: string;
+  vehicleRegNo?: string;
+  deliveryZones?: string;
+  invitedByUid: string;
+  invitedByName: string;
+  expiresInDays?: number;
+}): Promise<StaffInvitation> {
+  const token = generateTrackingToken();
+  const expires = new Date(Date.now() + (params.expiresInDays ?? 7) * 24 * 60 * 60 * 1000).toISOString();
+  const payload: Record<string, unknown> = {
+    token,
+    restaurantId: params.restaurantId,
+    restaurantName: params.restaurantName.slice(0, 120),
+    invitedEmail: params.invitedEmail.trim().toLowerCase(),
+    displayName: params.displayName.trim().slice(0, 120),
+    role: params.role,
+    status: 'pending',
+    expiresAt: expires,
+    invitedByUid: params.invitedByUid,
+    invitedByName: params.invitedByName.slice(0, 120),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.permissions?.length) payload.permissions = params.permissions;
+  if (params.phone?.trim()) payload.phone = params.phone.trim().slice(0, 40);
+  if (params.vehicleType?.trim()) payload.vehicleType = params.vehicleType.trim().slice(0, 60);
+  if (params.vehicleRegNo?.trim()) payload.vehicleRegNo = params.vehicleRegNo.trim().slice(0, 40);
+  if (params.deliveryZones?.trim()) payload.deliveryZones = params.deliveryZones.trim().slice(0, 240);
+
+  try {
+    await setDoc(doc(db, 'staff_invitations', token), payload);
+    await logAudit(
+      params.restaurantId,
+      params.invitedByUid,
+      params.invitedByName,
+      'staff_invited',
+      'invitation',
+      `Invited ${payload.invitedEmail} as ${params.role}`,
+      token.slice(0, 12)
+    );
+    return payload as unknown as StaffInvitation;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `staff_invitations/${token}`);
+  }
+}
+
+export async function revokeStaffInvitation(token: string, restaurantId: string, actorUid: string, actorName: string) {
+  try {
+    await updateDoc(doc(db, 'staff_invitations', token), {
+      status: 'revoked',
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(restaurantId, actorUid, actorName, 'invite_revoked', 'invitation', `Revoked invite ${token.slice(0, 8)}`, token.slice(0, 12));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `staff_invitations/${token}`);
+  }
+}
+
+export async function resendStaffInvitation(token: string, restaurantId: string, actorUid: string, actorName: string) {
+  const nextExpiry = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  try {
+    await updateDoc(doc(db, 'staff_invitations', token), {
+      status: 'pending',
+      expiresAt: nextExpiry,
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(restaurantId, actorUid, actorName, 'invite_renewed', 'invitation', `Renewed invite ${token.slice(0, 8)} for 7 days`, token.slice(0, 12));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `staff_invitations/${token}`);
+  }
+}
+
+export async function getStaffInvitationByToken(token: string): Promise<StaffInvitation | null> {
+  if (!/^[a-f0-9]{32,96}$/.test(token)) return null;
+  try {
+    const snap = await getDoc(doc(db, 'staff_invitations', token));
+    return snap.exists() ? (snap.data() as StaffInvitation) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function acceptStaffInvitation(params: {
+  invite: StaffInvitation;
+  userUid: string;
+  userEmail: string;
+  userDisplayName: string;
+}): Promise<void> {
+  const { invite, userUid, userEmail, userDisplayName } = params;
+  if (invite.status !== 'pending') {
+    throw new Error(`This invitation is already ${invite.status}.`);
+  }
+  if (new Date(invite.expiresAt).getTime() < Date.now()) {
+    throw new Error('This invitation link has expired. Ask your restaurant manager to renew it.');
+  }
+  if (userEmail.trim().toLowerCase() !== invite.invitedEmail.trim().toLowerCase()) {
+    throw new Error(
+      `This invitation is bound to ${invite.invitedEmail}. Please sign in with that exact email account.`
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const memberPayload: Record<string, unknown> = {
+    uid: userUid,
+    email: userEmail.trim().toLowerCase(),
+    displayName: (userDisplayName || invite.displayName).trim().slice(0, 120),
+    role: invite.role,
+    status: 'active',
+    restaurantId: invite.restaurantId,
+    inviteToken: invite.token,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (invite.permissions?.length) memberPayload.permissions = invite.permissions;
+  if (invite.phone) memberPayload.phone = invite.phone;
+  if (invite.vehicleType) memberPayload.vehicleType = invite.vehicleType;
+  if (invite.vehicleRegNo) memberPayload.vehicleRegNo = invite.vehicleRegNo;
+  if (invite.deliveryZones) memberPayload.deliveryZones = invite.deliveryZones;
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'staff_invitations', invite.token), {
+      status: 'accepted',
+      acceptedByUid: userUid,
+      acceptedAt: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'restaurants', invite.restaurantId, 'members', userUid), memberPayload);
+    batch.update(doc(db, 'users', userUid), {
+      restaurantId: invite.restaurantId,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `staff_invitations/${invite.token}`);
+  }
+}
+
+export async function assignDeliveryStaff(params: {
+  restaurantId: string;
+  order: Order;
+  staffMember: RestaurantMember;
+  actorUid: string;
+  actorName: string;
+}) {
+  const { restaurantId, order, staffMember, actorUid, actorName } = params;
+  const nowIso = new Date().toISOString();
+  const newHistory: OrderHistoryEvent[] = [
+    ...(order.history || []).slice(-25),
+    {
+      status: order.status,
+      at: nowIso,
+      actor: actorName,
+      note: `Assigned rider: ${staffMember.displayName}`,
+    },
+  ];
+  const orderUpdate: Record<string, unknown> = {
+    deliveryStatus: 'assigned' as DeliveryStatus,
+    deliveryStaffUid: staffMember.uid,
+    deliveryStaffName: staffMember.displayName.slice(0, 120),
+    assignedAt: nowIso,
+    history: newHistory,
+    updatedAt: serverTimestamp(),
+  };
+  if (staffMember.phone) orderUpdate.deliveryStaffPhone = staffMember.phone.slice(0, 40);
+
+  const orderRef = doc(db, 'restaurants', restaurantId, 'orders', order.id);
+  try {
+    if (order.trackingToken && /^[a-f0-9]{32,96}$/.test(order.trackingToken)) {
+      const batch = writeBatch(db);
+      batch.update(orderRef, orderUpdate);
+      batch.update(doc(db, 'order_tracking', order.trackingToken), {
+        deliveryStatus: 'assigned' as DeliveryStatus,
+        deliveryStaffName: staffMember.displayName.slice(0, 120),
+        assignedAt: nowIso,
+        history: newHistory,
+        updatedAt: serverTimestamp(),
+      });
+      try {
+        await batch.commit();
+      } catch {
+        await updateDoc(orderRef, orderUpdate);
+      }
+    } else {
+      await updateDoc(orderRef, orderUpdate);
+    }
+    await logAudit(
+      restaurantId,
+      actorUid,
+      actorName,
+      'delivery_assigned',
+      'order',
+      `${order.orderNumber} assigned to ${staffMember.displayName}`,
+      order.id
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, orderRef.path);
+  }
+}
+
+export async function updateDeliveryStatus(params: {
+  restaurantId: string;
+  order: Order;
+  nextDeliveryStatus: DeliveryStatus;
+  note?: string;
+  delayExtraMinutes?: number;
+  actorUid: string;
+  actorName: string;
+}) {
+  const { restaurantId, order, nextDeliveryStatus, actorUid, actorName } = params;
+  const nowIso = new Date().toISOString();
+
+  let nextOrderStatus: OrderStatus = order.status;
+  if (nextDeliveryStatus === 'out_for_delivery' || nextDeliveryStatus === 'picked_up') {
+    nextOrderStatus = 'out_for_delivery';
+  } else if (nextDeliveryStatus === 'delivered') {
+    nextOrderStatus = 'completed';
+  } else if (nextDeliveryStatus === 'cancelled') {
+    nextOrderStatus = 'cancelled';
+  }
+
+  const labelMap: Record<DeliveryStatus, string> = {
+    awaiting_assignment: 'Awaiting rider assignment',
+    assigned: 'Rider assigned',
+    picked_up: 'Order picked up by rider',
+    out_for_delivery: 'Out for delivery',
+    delivered: 'Delivered to customer',
+    failed_delivery: 'Delivery attempt failed',
+    cancelled: 'Delivery cancelled',
+  };
+
+  const newHistory: OrderHistoryEvent[] = [
+    ...(order.history || []).slice(-25),
+    {
+      status: nextOrderStatus,
+      at: nowIso,
+      actor: actorName,
+      note: params.note?.trim() || labelMap[nextDeliveryStatus],
+    },
+  ];
+
+  const orderUpdate: Record<string, unknown> = {
+    status: nextOrderStatus,
+    deliveryStatus: nextDeliveryStatus,
+    history: newHistory,
+    updatedAt: serverTimestamp(),
+  };
+  const trackingUpdate: Record<string, unknown> = {
+    status: nextOrderStatus,
+    deliveryStatus: nextDeliveryStatus,
+    history: newHistory,
+    updatedAt: serverTimestamp(),
+  };
+
+  if (nextDeliveryStatus === 'picked_up') {
+    orderUpdate.pickedUpAt = nowIso;
+    trackingUpdate.pickedUpAt = nowIso;
+  }
+  if (nextDeliveryStatus === 'delivered') {
+    orderUpdate.deliveredAt = nowIso;
+    trackingUpdate.deliveredAt = nowIso;
+  }
+  if (params.note?.trim()) {
+    orderUpdate.deliveryNotes = params.note.trim().slice(0, 290);
+  }
+  if (params.delayExtraMinutes && params.delayExtraMinutes > 0) {
+    const baseMin = order.etaMinMinutes ?? 30;
+    const baseMax = order.etaMaxMinutes ?? 45;
+    orderUpdate.etaMinMinutes = baseMin + params.delayExtraMinutes;
+    orderUpdate.etaMaxMinutes = baseMax + params.delayExtraMinutes;
+    orderUpdate.delayedReason = (params.note?.trim() || `Delayed by ~${params.delayExtraMinutes} min`).slice(0, 190);
+    trackingUpdate.etaMinMinutes = baseMin + params.delayExtraMinutes;
+    trackingUpdate.etaMaxMinutes = baseMax + params.delayExtraMinutes;
+    trackingUpdate.delayedReason = orderUpdate.delayedReason;
+  }
+
+  const orderRef = doc(db, 'restaurants', restaurantId, 'orders', order.id);
+  try {
+    if (order.trackingToken && /^[a-f0-9]{32,96}$/.test(order.trackingToken)) {
+      const batch = writeBatch(db);
+      batch.update(orderRef, orderUpdate);
+      batch.update(doc(db, 'order_tracking', order.trackingToken), trackingUpdate);
+      try {
+        await batch.commit();
+      } catch {
+        await updateDoc(orderRef, orderUpdate);
+      }
+    } else {
+      await updateDoc(orderRef, orderUpdate);
+    }
+    await logAudit(
+      restaurantId,
+      actorUid,
+      actorName,
+      'delivery_status',
+      'order',
+      `${order.orderNumber} delivery -> ${nextDeliveryStatus}`,
+      order.id
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, orderRef.path);
   }
 }
 

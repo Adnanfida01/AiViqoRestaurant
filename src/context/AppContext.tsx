@@ -38,6 +38,7 @@ import type {
   Reservation,
   Restaurant,
   RestaurantMember,
+  StaffInvitation,
   StockMovement,
   UserProfile,
   UserRole,
@@ -74,6 +75,7 @@ interface AppContextValue {
   customers: Customer[];
   loyaltyTransactions: LoyaltyTransaction[];
   members: RestaurantMember[];
+  invitations: StaffInvitation[];
   auditLogs: AuditLog[];
   dataLoading: boolean;
   seeding: boolean;
@@ -145,7 +147,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [loyaltyTransactions, setLoyaltyTransactions] = useState<LoyaltyTransaction[]>([]);
   const [members, setMembers] = useState<RestaurantMember[]>([]);
+  const [invitations, setInvitations] = useState<StaffInvitation[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [memberRoleOverride, setMemberRoleOverride] = useState<UserRole | null>(null);
   const [dataLoading, setDataLoading] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [toasts, setToasts] = useState<ToastMsg[]>([]);
@@ -194,6 +198,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
       }
       const list = snap.docs.map((d) => d.data() as Restaurant);
+      // Also check invited restaurant membership stored on /users/{uid}.restaurantId
+      const uSnap = await getDoc(doc(db, 'users', firebaseUser.uid));
+      const linkedRid = uSnap.exists() ? (uSnap.data() as UserProfile).restaurantId : undefined;
+      if (linkedRid && !list.some((r) => r.id === linkedRid)) {
+        try {
+          const mSnap = await getDoc(doc(db, 'restaurants', linkedRid, 'members', firebaseUser.uid));
+          if (mSnap.exists() && (mSnap.data() as RestaurantMember).status === 'active') {
+            const rDoc = await getDoc(doc(db, 'restaurants', linkedRid));
+            if (rDoc.exists()) {
+              list.push(rDoc.data() as Restaurant);
+            }
+          }
+        } catch {
+          // non-member or inaccessible
+        }
+      }
       setRestaurants(list);
       if (list.length > 0 && (!activeRestaurantId || !list.some((r) => r.id === activeRestaurantId))) {
         setActiveRestaurantId(list[0].id);
@@ -265,6 +285,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         const list = rSnap.docs.map((d) => d.data() as Restaurant);
 
+        // Also check invited restaurant membership linked on user profile
+        const hydratedProfile = uSnap.exists() ? (uSnap.data() as UserProfile) : null;
+        const linkedRid = hydratedProfile?.restaurantId;
+        if (linkedRid && !list.some((r) => r.id === linkedRid)) {
+          try {
+            const mSnap = await getDoc(doc(db, 'restaurants', linkedRid, 'members', user.uid));
+            if (mSnap.exists() && (mSnap.data() as RestaurantMember).status === 'active') {
+              const rDoc = await getDoc(doc(db, 'restaurants', linkedRid));
+              if (rDoc.exists()) {
+                list.push(rDoc.data() as Restaurant);
+              }
+            }
+          } catch {
+            // ignore if not a member
+          }
+        }
+
         if (list.length === 0 && superVerified) {
           setSeeding(true);
           try {
@@ -303,52 +340,114 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return unsub;
   }, [toast]);
 
-  // Live Firestore subscriptions for the active restaurant (bounded limits!)
+  // Live Firestore subscriptions for the active restaurant (bounded limits & delivery rider isolation!)
   useEffect(() => {
     if (!authReady || !firebaseUser || !activeRestaurantId) return;
+    let cancelled = false;
     setDataLoading(true);
     const rid = activeRestaurantId;
     const unsubs: (() => void)[] = [];
 
-    const sub = <T,>(
-      subName: string,
-      maxDocs: number,
-      setter: React.Dispatch<React.SetStateAction<T[]>>,
-      onReady?: () => void
-    ) => {
-      const path = `restaurants/${rid}/${subName}`;
-      const q = query(collection(db, path), where('restaurantId', '==', rid), limit(maxDocs));
-      const u = onSnapshot(
-        q,
-        (snap) => {
-          setter(snap.docs.map((d) => d.data() as T));
-          if (onReady) onReady();
-        },
-        (err) => {
-          console.warn(`Listener skipped on ${path}:`, err.message);
-          if (onReady) onReady();
+    const setupListeners = async () => {
+      let resolvedRole: UserRole = isSuperAdmin ? 'super_admin' : profile?.role || 'owner';
+      if (!isSuperAdmin) {
+        try {
+          const mSnap = await getDoc(doc(db, 'restaurants', rid, 'members', firebaseUser.uid));
+          if (mSnap.exists()) {
+            resolvedRole = (mSnap.data() as RestaurantMember).role;
+          }
+        } catch {
+          // fallback to profile role
         }
+      }
+      if (cancelled) return;
+      setMemberRoleOverride(resolvedRole);
+
+      const sub = <T,>(
+        subName: string,
+        maxDocs: number,
+        setter: React.Dispatch<React.SetStateAction<T[]>>,
+        onReady?: () => void
+      ) => {
+        const path = `restaurants/${rid}/${subName}`;
+        const q = query(collection(db, path), where('restaurantId', '==', rid), limit(maxDocs));
+        const u = onSnapshot(
+          q,
+          (snap) => {
+            setter(snap.docs.map((d) => d.data() as T));
+            if (onReady) onReady();
+          },
+          (err) => {
+            console.warn(`Listener skipped on ${path}:`, err.message);
+            if (onReady) onReady();
+          }
+        );
+        unsubs.push(u);
+      };
+
+      // Orders query scopes delivery riders strictly to their own assigned deliveries
+      const ordersQuery =
+        resolvedRole === 'delivery'
+          ? query(
+              collection(db, `restaurants/${rid}/orders`),
+              where('restaurantId', '==', rid),
+              where('deliveryStaffUid', '==', firebaseUser.uid),
+              limit(100)
+            )
+          : query(
+              collection(db, `restaurants/${rid}/orders`),
+              where('restaurantId', '==', rid),
+              limit(150)
+            );
+      unsubs.push(
+        onSnapshot(
+          ordersQuery,
+          (snap) => {
+            setOrders(snap.docs.map((d) => d.data() as Order));
+            setDataLoading(false);
+          },
+          (err) => {
+            console.warn(`Listener skipped on restaurants/${rid}/orders:`, err.message);
+            setDataLoading(false);
+          }
+        )
       );
-      unsubs.push(u);
+
+      sub<MenuCategory>('categories', 40, setCategories);
+      sub<MenuProduct>('products', 120, setProducts);
+      sub<DiningTable>('tables', 60, setTables);
+      sub<RestaurantMember>('members', 50, setMembers);
+
+      if (resolvedRole !== 'delivery') {
+        sub<Ingredient>('ingredients', 100, setIngredients);
+        sub<StockMovement>('stockMovements', 120, setStockMovements);
+        sub<Reservation>('reservations', 100, setReservations);
+        sub<Customer>('customers', 120, setCustomers);
+        sub<LoyaltyTransaction>('loyaltyTransactions', 120, setLoyaltyTransactions);
+      }
+
+      if (resolvedRole === 'super_admin' || resolvedRole === 'owner' || resolvedRole === 'manager') {
+        sub<Expense>('expenses', 100, setExpenses);
+        sub<AuditLog>('auditLogs', 60, setAuditLogs);
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'staff_invitations'), where('restaurantId', '==', rid), limit(50)),
+            (snap) => setInvitations(snap.docs.map((d) => d.data() as StaffInvitation)),
+            (err) => console.warn('Invitations listener skipped:', err.message)
+          )
+        );
+      } else {
+        setInvitations([]);
+      }
     };
 
-    sub<MenuCategory>('categories', 40, setCategories);
-    sub<MenuProduct>('products', 120, setProducts);
-    sub<DiningTable>('tables', 60, setTables);
-    sub<Order>('orders', 150, setOrders, () => setDataLoading(false));
-    sub<Ingredient>('ingredients', 100, setIngredients);
-    sub<StockMovement>('stockMovements', 120, setStockMovements);
-    sub<Expense>('expenses', 100, setExpenses);
-    sub<Reservation>('reservations', 100, setReservations);
-    sub<Customer>('customers', 120, setCustomers);
-    sub<LoyaltyTransaction>('loyaltyTransactions', 120, setLoyaltyTransactions);
-    sub<RestaurantMember>('members', 50, setMembers);
-    sub<AuditLog>('auditLogs', 60, setAuditLogs);
+    setupListeners();
 
     return () => {
+      cancelled = true;
       unsubs.forEach((u) => u());
     };
-  }, [authReady, firebaseUser, activeRestaurantId]);
+  }, [authReady, firebaseUser, activeRestaurantId, isSuperAdmin, profile?.role]);
 
   const signInEmail = useCallback(async (email: string, password: string) => {
     await signInWithEmailAndPassword(auth, email.trim(), password);
@@ -474,7 +573,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const activeRestaurant = restaurants.find((r) => r.id === activeRestaurantId) || null;
   const activeRole: UserRole = isSuperAdmin
     ? 'super_admin'
-    : members.find((m) => m.uid === firebaseUser?.uid)?.role || profile?.role || 'owner';
+    : memberRoleOverride || members.find((m) => m.uid === firebaseUser?.uid)?.role || profile?.role || 'owner';
 
   return (
     <AppContext.Provider
@@ -501,6 +600,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         customers,
         loyaltyTransactions,
         members,
+        invitations,
         auditLogs,
         dataLoading,
         seeding,

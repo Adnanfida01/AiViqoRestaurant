@@ -77,9 +77,42 @@ service cloud.firestore {
         && isValidId(d.uid)
         && strOk(d.email, 200)
         && strOk(d.displayName, 120)
-        && d.role in ['super_admin', 'owner', 'manager', 'cashier', 'kitchen']
+        && d.role in ['super_admin', 'owner', 'manager', 'cashier', 'kitchen', 'waiter', 'inventory_manager', 'delivery']
         && optStrOk(d, 'restaurantId', 128)
         && d.status in ['active', 'inactive'];
+    }
+
+    function isValidPaymentSettings(p) {
+      return p is map
+        && p.keys().hasOnly([
+          'cashEnabled', 'bankTransferEnabled', 'onlinePaymentEnabled', 'cardEnabled',
+          'bankName', 'accountHolderName', 'accountNumberOrIban', 'bankInstructions', 'onlineInstructions'
+        ])
+        && (!('cashEnabled' in p) || p.cashEnabled is bool)
+        && (!('bankTransferEnabled' in p) || p.bankTransferEnabled is bool)
+        && (!('onlinePaymentEnabled' in p) || p.onlinePaymentEnabled is bool)
+        && (!('cardEnabled' in p) || p.cardEnabled is bool)
+        && optStrOk(p, 'bankName', 100)
+        && optStrOk(p, 'accountHolderName', 120)
+        && optStrOk(p, 'accountNumberOrIban', 80)
+        && optStrOk(p, 'bankInstructions', 400)
+        && optStrOk(p, 'onlineInstructions', 400);
+    }
+
+    function isValidDeliverySettings(ds) {
+      return ds is map
+        && ds.keys().hasOnly([
+          'deliveryEnabled', 'fixedFee', 'freeDeliveryThreshold', 'minOrderAmount',
+          'deliveryEtaMin', 'deliveryEtaMax', 'prepWorkloadBufferMin', 'serviceAreas'
+        ])
+        && (!('deliveryEnabled' in ds) || ds.deliveryEnabled is bool)
+        && (!('fixedFee' in ds) || numNonNeg(ds.fixedFee))
+        && (!('freeDeliveryThreshold' in ds) || numNonNeg(ds.freeDeliveryThreshold))
+        && (!('minOrderAmount' in ds) || numNonNeg(ds.minOrderAmount))
+        && (!('deliveryEtaMin' in ds) || (numNonNeg(ds.deliveryEtaMin) && ds.deliveryEtaMin <= 240))
+        && (!('deliveryEtaMax' in ds) || (numNonNeg(ds.deliveryEtaMax) && ds.deliveryEtaMax <= 360))
+        && (!('prepWorkloadBufferMin' in ds) || (numNonNeg(ds.prepWorkloadBufferMin) && ds.prepWorkloadBufferMin <= 180))
+        && optStrOk(ds, 'serviceAreas', 400);
     }
 
     function isValidRestaurant(d) {
@@ -90,6 +123,7 @@ service cloud.firestore {
           'onlineOrderingEnabled', 'reservationsEnabled', 'operatingHours',
           'secondaryLanguage', 'subscriptionPlan', 'status', 'isDemo',
           'ownerUid', 'loyaltyEarnPer100', 'loyaltyRedeemValue',
+          'paymentSettings', 'deliverySettings',
           'createdAt', 'updatedAt'
         ])
         && isValidId(d.id)
@@ -112,18 +146,30 @@ service cloud.firestore {
         && (!('isDemo' in d) || d.isDemo is bool)
         && isValidId(d.ownerUid)
         && (!('loyaltyEarnPer100' in d) || numNonNeg(d.loyaltyEarnPer100))
-        && (!('loyaltyRedeemValue' in d) || numNonNeg(d.loyaltyRedeemValue));
+        && (!('loyaltyRedeemValue' in d) || numNonNeg(d.loyaltyRedeemValue))
+        && (!('paymentSettings' in d) || isValidPaymentSettings(d.paymentSettings))
+        && (!('deliverySettings' in d) || isValidDeliverySettings(d.deliverySettings));
     }
 
     function isValidMember(d) {
       return d.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'restaurantId', 'createdAt', 'updatedAt'])
-        && d.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'status', 'restaurantId', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly([
+          'uid', 'email', 'displayName', 'role', 'status', 'restaurantId',
+          'permissions', 'phone', 'vehicleType', 'vehicleRegNo', 'deliveryZones',
+          'inviteToken', 'createdAt', 'updatedAt'
+        ])
         && isValidId(d.uid)
         && isValidId(d.restaurantId)
         && strOk(d.email, 200)
         && strOk(d.displayName, 120)
-        && d.role in ['owner', 'manager', 'cashier', 'kitchen']
-        && d.status in ['active', 'inactive'];
+        && d.role in ['owner', 'manager', 'cashier', 'kitchen', 'waiter', 'inventory_manager', 'delivery']
+        && d.status in ['active', 'inactive']
+        && (!('permissions' in d) || (d.permissions is list && d.permissions.size() <= 20))
+        && optStrOk(d, 'phone', 40)
+        && optStrOk(d, 'vehicleType', 60)
+        && optStrOk(d, 'vehicleRegNo', 40)
+        && optStrOk(d, 'deliveryZones', 240)
+        && optStrOk(d, 'inviteToken', 96);
     }
 
     function isValidCategory(d) {
@@ -182,9 +228,13 @@ service cloud.firestore {
         && d.keys().hasOnly([
           'id', 'orderNumber', 'restaurantId', 'source', 'orderType',
           'tableId', 'tableCode', 'customerId', 'customerName', 'customerPhone', 'customerAddress',
-          'items', 'subtotal', 'discountAmount', 'discountReason', 'taxRate', 'taxAmount', 'total',
-          'paymentMethod', 'paymentStatus', 'status', 'notes',
-          'inventoryDeducted', 'loyaltyPointsAwarded', 'loyaltyPointsRedeemed',
+          'deliveryArea', 'deliveryInstructions',
+          'items', 'subtotal', 'discountAmount', 'discountReason', 'taxRate', 'taxAmount', 'deliveryFee', 'total',
+          'paymentMethod', 'paymentReference', 'paymentStatus', 'status',
+          'deliveryStatus', 'deliveryStaffUid', 'deliveryStaffName', 'deliveryStaffPhone',
+          'assignedAt', 'pickedUpAt', 'deliveredAt', 'deliveryNotes',
+          'etaMinMinutes', 'etaMaxMinutes', 'delayedReason',
+          'notes', 'inventoryDeducted', 'loyaltyPointsAwarded', 'loyaltyPointsRedeemed',
           'orderedAt', 'history', 'trackingToken', 'createdByUid', 'isDemo', 'createdAt', 'updatedAt'
         ])
         && isValidId(d.id) && isValidId(d.restaurantId)
@@ -197,22 +247,37 @@ service cloud.firestore {
         && optStrOk(d, 'customerName', 120)
         && optStrOk(d, 'customerPhone', 40)
         && optStrOk(d, 'customerAddress', 300)
+        && optStrOk(d, 'deliveryArea', 120)
+        && optStrOk(d, 'deliveryInstructions', 300)
         && d.items is list && d.items.size() >= 1 && d.items.size() <= 40
         && numNonNeg(d.subtotal)
         && (!('discountAmount' in d) || numNonNeg(d.discountAmount))
         && optStrOk(d, 'discountReason', 120)
         && (!('taxRate' in d) || numNonNeg(d.taxRate))
         && numNonNeg(d.taxAmount)
+        && (!('deliveryFee' in d) || numNonNeg(d.deliveryFee))
         && numNonNeg(d.total)
-        && (!('paymentMethod' in d) || d.paymentMethod in ['cash', 'card', 'easypaisa', 'jazzcash', 'bank'])
-        && d.paymentStatus in ['unpaid', 'paid', 'refunded']
+        && (!('paymentMethod' in d) || d.paymentMethod in ['cash', 'card', 'online', 'easypaisa', 'jazzcash', 'bank'])
+        && optStrOk(d, 'paymentReference', 120)
+        && d.paymentStatus in ['unpaid', 'paid', 'failed', 'refunded']
         && d.status in ['pending', 'confirmed', 'preparing', 'ready', 'out_for_delivery', 'completed', 'cancelled']
+        && (!('deliveryStatus' in d) || d.deliveryStatus in ['awaiting_assignment', 'assigned', 'picked_up', 'out_for_delivery', 'delivered', 'failed_delivery', 'cancelled'])
+        && optStrOk(d, 'deliveryStaffUid', 128)
+        && optStrOk(d, 'deliveryStaffName', 120)
+        && optStrOk(d, 'deliveryStaffPhone', 40)
+        && optStrOk(d, 'assignedAt', 60)
+        && optStrOk(d, 'pickedUpAt', 60)
+        && optStrOk(d, 'deliveredAt', 60)
+        && optStrOk(d, 'deliveryNotes', 300)
+        && (!('etaMinMinutes' in d) || numNonNeg(d.etaMinMinutes))
+        && (!('etaMaxMinutes' in d) || numNonNeg(d.etaMaxMinutes))
+        && optStrOk(d, 'delayedReason', 200)
         && optStrOk(d, 'notes', 400)
         && (!('inventoryDeducted' in d) || d.inventoryDeducted is bool)
         && (!('loyaltyPointsAwarded' in d) || d.loyaltyPointsAwarded is bool)
         && (!('loyaltyPointsRedeemed' in d) || numNonNeg(d.loyaltyPointsRedeemed))
         && strOk(d.orderedAt, 60)
-        && (!('history' in d) || (d.history is list && d.history.size() <= 30))
+        && (!('history' in d) || (d.history is list && d.history.size() <= 40))
         && optStrOk(d, 'trackingToken', 96)
         && optStrOk(d, 'createdByUid', 128)
         && (!('isDemo' in d) || d.isDemo is bool);
@@ -301,7 +366,11 @@ service cloud.firestore {
 
     function isValidPublicMenu(d) {
       return d.keys().hasAll(['slug', 'restaurantId', 'name', 'currency', 'onlineOrderingEnabled', 'categories', 'products', 'tables', 'updatedAt'])
-        && d.keys().hasOnly(['slug', 'restaurantId', 'name', 'coverUrl', 'address', 'phone', 'currency', 'taxRate', 'operatingHours', 'onlineOrderingEnabled', 'categories', 'products', 'tables', 'updatedAt'])
+        && d.keys().hasOnly([
+          'slug', 'restaurantId', 'name', 'coverUrl', 'address', 'phone', 'currency', 'taxRate',
+          'operatingHours', 'onlineOrderingEnabled', 'paymentSettings', 'deliverySettings',
+          'categories', 'products', 'tables', 'updatedAt'
+        ])
         && strOk(d.slug, 120) && isValidId(d.restaurantId)
         && strOk(d.name, 120) && optStrOk(d, 'coverUrl', 500)
         && optStrOk(d, 'address', 300) && optStrOk(d, 'phone', 40)
@@ -309,6 +378,8 @@ service cloud.firestore {
         && (!('taxRate' in d) || numNonNeg(d.taxRate))
         && optStrOk(d, 'operatingHours', 200)
         && d.onlineOrderingEnabled is bool
+        && (!('paymentSettings' in d) || isValidPaymentSettings(d.paymentSettings))
+        && (!('deliverySettings' in d) || isValidDeliverySettings(d.deliverySettings))
         && d.categories is list && d.categories.size() <= 40
         && d.products is list && d.products.size() <= 150
         && d.tables is list && d.tables.size() <= 80;
@@ -327,8 +398,11 @@ service cloud.firestore {
         && d.keys().hasOnly([
           'token', 'restaurantId', 'restaurantName', 'restaurantSlug', 'restaurantPhone',
           'currency', 'orderId', 'orderNumber', 'orderType', 'tableCode',
-          'items', 'subtotal', 'discountAmount', 'taxRate', 'taxAmount', 'total',
-          'paymentMethod', 'paymentStatus', 'status', 'notes', 'orderedAt', 'history', 'updatedAt'
+          'items', 'subtotal', 'discountAmount', 'taxRate', 'taxAmount', 'deliveryFee', 'total',
+          'paymentMethod', 'paymentReference', 'paymentStatus', 'status',
+          'deliveryStatus', 'deliveryStaffName', 'assignedAt', 'pickedUpAt', 'deliveredAt',
+          'etaMinMinutes', 'etaMaxMinutes', 'delayedReason',
+          'notes', 'orderedAt', 'history', 'updatedAt'
         ])
         && isValidTrackingToken(d.token)
         && isValidId(d.restaurantId)
@@ -345,13 +419,53 @@ service cloud.firestore {
         && (!('discountAmount' in d) || numNonNeg(d.discountAmount))
         && (!('taxRate' in d) || numNonNeg(d.taxRate))
         && numNonNeg(d.taxAmount)
+        && (!('deliveryFee' in d) || numNonNeg(d.deliveryFee))
         && numNonNeg(d.total)
-        && (!('paymentMethod' in d) || d.paymentMethod in ['cash', 'card', 'easypaisa', 'jazzcash', 'bank'])
-        && d.paymentStatus in ['unpaid', 'paid', 'refunded']
+        && (!('paymentMethod' in d) || d.paymentMethod in ['cash', 'card', 'online', 'easypaisa', 'jazzcash', 'bank'])
+        && optStrOk(d, 'paymentReference', 120)
+        && d.paymentStatus in ['unpaid', 'paid', 'failed', 'refunded']
         && d.status in ['pending', 'confirmed', 'preparing', 'ready', 'out_for_delivery', 'completed', 'cancelled']
+        && (!('deliveryStatus' in d) || d.deliveryStatus in ['awaiting_assignment', 'assigned', 'picked_up', 'out_for_delivery', 'delivered', 'failed_delivery', 'cancelled'])
+        && optStrOk(d, 'deliveryStaffName', 120)
+        && optStrOk(d, 'assignedAt', 60)
+        && optStrOk(d, 'pickedUpAt', 60)
+        && optStrOk(d, 'deliveredAt', 60)
+        && (!('etaMinMinutes' in d) || numNonNeg(d.etaMinMinutes))
+        && (!('etaMaxMinutes' in d) || numNonNeg(d.etaMaxMinutes))
+        && optStrOk(d, 'delayedReason', 200)
         && optStrOk(d, 'notes', 400)
         && strOk(d.orderedAt, 60)
-        && (!('history' in d) || (d.history is list && d.history.size() <= 30));
+        && (!('history' in d) || (d.history is list && d.history.size() <= 40));
+    }
+
+    function isValidInvitation(d) {
+      return d.keys().hasAll([
+          'token', 'restaurantId', 'restaurantName', 'invitedEmail', 'displayName',
+          'role', 'status', 'expiresAt', 'invitedByUid', 'invitedByName', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'token', 'restaurantId', 'restaurantName', 'invitedEmail', 'displayName',
+          'role', 'permissions', 'status', 'expiresAt', 'invitedByUid', 'invitedByName',
+          'acceptedByUid', 'acceptedAt', 'phone', 'vehicleType', 'vehicleRegNo', 'deliveryZones',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidTrackingToken(d.token)
+        && isValidId(d.restaurantId)
+        && strOk(d.restaurantName, 120)
+        && strOk(d.invitedEmail, 200)
+        && strOk(d.displayName, 120)
+        && d.role in ['manager', 'cashier', 'kitchen', 'waiter', 'inventory_manager', 'delivery']
+        && (!('permissions' in d) || (d.permissions is list && d.permissions.size() <= 20))
+        && d.status in ['pending', 'accepted', 'revoked', 'expired']
+        && strOk(d.expiresAt, 60)
+        && isValidId(d.invitedByUid)
+        && strOk(d.invitedByName, 120)
+        && optStrOk(d, 'acceptedByUid', 128)
+        && optStrOk(d, 'acceptedAt', 60)
+        && optStrOk(d, 'phone', 40)
+        && optStrOk(d, 'vehicleType', 60)
+        && optStrOk(d, 'vehicleRegNo', 40)
+        && optStrOk(d, 'deliveryZones', 240);
     }
 
     // Admins collection (read-only by self/super admin)
@@ -413,7 +527,13 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/restaurants/$(incoming().restaurantId)/orders/$(incoming().orderId)).data.total == incoming().total;
       allow update: if isValidTrackingToken(token)
         && isValidOrderTracking(incoming())
-        && isActiveMember(existing().restaurantId)
+        && (
+          hasRole(existing().restaurantId, ['owner', 'manager', 'cashier', 'kitchen', 'waiter']) ||
+          (
+            hasRole(existing().restaurantId, ['delivery']) &&
+            get(/databases/$(database)/documents/restaurants/$(existing().restaurantId)/orders/$(existing().orderId)).data.deliveryStaffUid == request.auth.uid
+          )
+        )
         && incoming().token == existing().token
         && incoming().restaurantId == existing().restaurantId
         && incoming().orderId == existing().orderId
@@ -421,8 +541,52 @@ service cloud.firestore {
         && incoming().orderedAt == existing().orderedAt
         && incoming().total == existing().total
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'paymentMethod', 'history', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'paymentStatus', 'paymentMethod',
+          'deliveryStatus', 'deliveryStaffName', 'assignedAt', 'pickedUpAt', 'deliveredAt',
+          'etaMinMinutes', 'etaMaxMinutes', 'delayedReason',
+          'history', 'updatedAt'
+        ]);
       allow delete: if isSuperAdmin();
+    }
+
+    // Secure single-use staff invitations keyed by unguessable cryptographic token
+    match /staff_invitations/{token} {
+      allow get: if isValidTrackingToken(token);
+      allow list: if isSignedIn() && isOwnerOrManager(resource.data.restaurantId);
+      allow create: if isSignedIn()
+        && isValidTrackingToken(token)
+        && isValidInvitation(incoming())
+        && incoming().token == token
+        && isOwnerOrManager(incoming().restaurantId)
+        && incoming().status == 'pending'
+        && incoming().invitedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidTrackingToken(token)
+        && isValidInvitation(incoming())
+        && incoming().token == existing().token
+        && incoming().restaurantId == existing().restaurantId
+        && incoming().invitedEmail == existing().invitedEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isOwnerOrManager(existing().restaurantId) &&
+            incoming().role in ['manager', 'cashier', 'kitchen', 'waiter', 'inventory_manager', 'delivery'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'expiresAt', 'role', 'permissions', 'displayName', 'updatedAt'])
+          ) ||
+          (
+            request.auth.token.email != null &&
+            request.auth.token.email.lower() == existing().invitedEmail &&
+            existing().status == 'pending' &&
+            incoming().status == 'accepted' &&
+            incoming().acceptedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'acceptedAt', 'updatedAt'])
+          )
+        );
+      allow delete: if isSuperAdmin() || (isSignedIn() && isOwnerOrManager(existing().restaurantId));
     }
 
     // Multi-tenant restaurant roots
@@ -450,6 +614,7 @@ service cloud.firestore {
               'currency', 'timezone', 'taxRate', 'serviceChargeRate',
               'onlineOrderingEnabled', 'reservationsEnabled', 'operatingHours',
               'secondaryLanguage', 'loyaltyEarnPer100', 'loyaltyRedeemValue',
+              'paymentSettings', 'deliverySettings',
               'updatedAt'
             ])
           )
@@ -471,6 +636,20 @@ service cloud.firestore {
               uid == request.auth.uid &&
               incoming().role == 'owner' &&
               getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)).data.ownerUid == request.auth.uid
+            ) ||
+            (
+              uid == request.auth.uid &&
+              'inviteToken' in incoming() &&
+              isValidTrackingToken(incoming().inviteToken) &&
+              incoming().role in ['manager', 'cashier', 'kitchen', 'waiter', 'inventory_manager', 'delivery'] &&
+              incoming().status == 'active' &&
+              request.auth.token.email != null &&
+              get(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.restaurantId == restaurantId &&
+              get(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.invitedEmail == request.auth.token.email.lower() &&
+              get(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.role == incoming().role &&
+              get(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.status == 'pending' &&
+              getAfter(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.status == 'accepted' &&
+              getAfter(/databases/$(database)/documents/staff_invitations/$(incoming().inviteToken)).data.acceptedByUid == request.auth.uid
             )
           );
         allow update: if isSignedIn() && isValidId(uid) && isValidMember(incoming())
@@ -480,7 +659,10 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && isOwnerOrManager(restaurantId)
           && (isOwner(restaurantId) || (existing().role != 'owner' && incoming().role != 'owner'))
-          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'status', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'role', 'status', 'permissions',
+            'phone', 'vehicleType', 'vehicleRegNo', 'deliveryZones', 'updatedAt'
+          ]);
         allow delete: if isOwner(restaurantId);
       }
 
@@ -530,17 +712,23 @@ service cloud.firestore {
         allow delete: if isOwnerOrManager(restaurantId);
       }
 
-      // Orders (supports authenticated POS staff AND public QR menu order creation)
+      // Orders (supports authenticated staff, delivery rider isolation, AND public QR menu order creation)
       match /orders/{orderId} {
-        allow get: if isValidId(orderId) && isActiveMember(restaurantId);
-        allow list: if isActiveMember(restaurantId) && resource.data.restaurantId == restaurantId;
+        allow get: if isValidId(orderId) && (
+          hasRole(restaurantId, ['owner', 'manager', 'cashier', 'kitchen', 'waiter', 'inventory_manager']) ||
+          (hasRole(restaurantId, ['delivery']) && resource.data.deliveryStaffUid == request.auth.uid)
+        );
+        allow list: if resource.data.restaurantId == restaurantId && (
+          hasRole(restaurantId, ['owner', 'manager', 'cashier', 'kitchen', 'waiter', 'inventory_manager']) ||
+          (hasRole(restaurantId, ['delivery']) && resource.data.deliveryStaffUid == request.auth.uid)
+        );
         allow create: if isValidId(orderId) && isValidOrder(incoming())
           && incoming().id == orderId
           && incoming().restaurantId == restaurantId
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && (
-            (isPosStaff(restaurantId) && incoming().source == 'pos') ||
+            (hasRole(restaurantId, ['owner', 'manager', 'cashier', 'waiter']) && incoming().source == 'pos') ||
             (
               incoming().source == 'qr_menu' &&
               incoming().status == 'pending' &&
@@ -560,9 +748,12 @@ service cloud.firestore {
               existing().status != 'cancelled' &&
               (
                 (
-                  isPosStaff(restaurantId) &&
+                  hasRole(restaurantId, ['owner', 'manager', 'cashier', 'waiter']) &&
                   incoming().diff(existing()).affectedKeys().hasOnly([
-                    'status', 'paymentStatus', 'paymentMethod', 'notes',
+                    'status', 'paymentStatus', 'paymentMethod', 'paymentReference', 'notes',
+                    'deliveryStatus', 'deliveryStaffUid', 'deliveryStaffName', 'deliveryStaffPhone',
+                    'assignedAt', 'pickedUpAt', 'deliveredAt', 'deliveryNotes',
+                    'etaMinMinutes', 'etaMaxMinutes', 'delayedReason',
                     'inventoryDeducted', 'loyaltyPointsAwarded', 'loyaltyPointsRedeemed',
                     'history', 'updatedAt'
                   ])
@@ -571,6 +762,17 @@ service cloud.firestore {
                   isKitchenOrManager(restaurantId) &&
                   incoming().diff(existing()).affectedKeys().hasOnly(['status', 'history', 'updatedAt']) &&
                   incoming().status in ['confirmed', 'preparing', 'ready']
+                ) ||
+                (
+                  hasRole(restaurantId, ['delivery']) &&
+                  existing().orderType == 'delivery' &&
+                  existing().deliveryStaffUid == request.auth.uid &&
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'status', 'deliveryStatus', 'pickedUpAt', 'deliveredAt',
+                    'deliveryNotes', 'etaMinMinutes', 'etaMaxMinutes', 'delayedReason',
+                    'history', 'updatedAt'
+                  ]) &&
+                  incoming().status in ['ready', 'out_for_delivery', 'completed', 'cancelled']
                 )
               )
             )
@@ -582,24 +784,24 @@ service cloud.firestore {
       match /ingredients/{ingredientId} {
         allow get: if isValidId(ingredientId) && isActiveMember(restaurantId);
         allow list: if isActiveMember(restaurantId) && resource.data.restaurantId == restaurantId;
-        allow create: if isOwnerOrManager(restaurantId) && isValidId(ingredientId) && isValidIngredient(incoming())
+        allow create: if hasRole(restaurantId, ['owner', 'manager', 'inventory_manager']) && isValidId(ingredientId) && isValidIngredient(incoming())
           && incoming().id == ingredientId && incoming().restaurantId == restaurantId
           && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-        allow update: if isPosStaff(restaurantId) && isValidId(ingredientId) && isValidIngredient(incoming())
+        allow update: if hasRole(restaurantId, ['owner', 'manager', 'cashier', 'inventory_manager']) && isValidId(ingredientId) && isValidIngredient(incoming())
           && incoming().id == existing().id && incoming().restaurantId == existing().restaurantId
           && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time
           && (
-            (isOwnerOrManager(restaurantId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'unit', 'currentStock', 'lowStockThreshold', 'costPerUnit', 'supplier', 'updatedAt'])) ||
+            (hasRole(restaurantId, ['owner', 'manager', 'inventory_manager']) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'unit', 'currentStock', 'lowStockThreshold', 'costPerUnit', 'supplier', 'updatedAt'])) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'updatedAt'])
           );
-        allow delete: if isOwnerOrManager(restaurantId);
+        allow delete: if hasRole(restaurantId, ['owner', 'manager', 'inventory_manager']);
       }
 
       // Stock movement audit ledger (immutable)
       match /stockMovements/{movementId} {
         allow get: if isValidId(movementId) && isActiveMember(restaurantId);
         allow list: if isActiveMember(restaurantId) && resource.data.restaurantId == restaurantId;
-        allow create: if isPosStaff(restaurantId) && isValidId(movementId) && isValidStockMovement(incoming())
+        allow create: if hasRole(restaurantId, ['owner', 'manager', 'cashier', 'inventory_manager']) && isValidId(movementId) && isValidStockMovement(incoming())
           && incoming().id == movementId && incoming().restaurantId == restaurantId
           && incoming().createdByUid == request.auth.uid
           && incoming().createdAt == request.time;

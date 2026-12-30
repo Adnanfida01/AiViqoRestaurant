@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
+  Bike,
   Check,
   CheckCircle2,
   ChefHat,
@@ -17,6 +19,9 @@ import {
   formatCurrency,
   formatShortDate,
   formatTime,
+  getPaymentMethodLabel,
+  getPaymentStatusBadgeClass,
+  getPaymentStatusLabel,
   getStatusBadgeClass,
   getStatusLabel,
 } from '../../lib/utils';
@@ -28,7 +33,7 @@ interface OrderTrackingPanelProps {
   onBackToMenu?: () => void;
 }
 
-const STAGES: {
+const STANDARD_STAGES: {
   key: string;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
@@ -40,7 +45,21 @@ const STAGES: {
   { key: 'completed', label: 'Completed', icon: Check },
 ];
 
-function stageIndex(status: OrderStatus): number {
+const DELIVERY_STAGES: {
+  key: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { key: 'pending', label: 'Received', icon: ReceiptText },
+  { key: 'confirmed', label: 'Confirmed', icon: CheckCircle2 },
+  { key: 'preparing', label: 'Preparing', icon: Flame },
+  { key: 'ready', label: 'Ready', icon: ChefHat },
+  { key: 'assigned', label: 'Assigned', icon: Bike },
+  { key: 'out_for_delivery', label: 'On Way', icon: Truck },
+  { key: 'delivered', label: 'Delivered', icon: Check },
+];
+
+function standardStageIndex(status: OrderStatus): number {
   switch (status) {
     case 'pending':
       return 0;
@@ -56,6 +75,25 @@ function stageIndex(status: OrderStatus): number {
     default:
       return -1;
   }
+}
+
+function deliveryStageIndex(tracking: OrderTrackingDoc): number {
+  if (tracking.deliveryStatus === 'delivered' || tracking.status === 'completed') return 6;
+  if (
+    tracking.deliveryStatus === 'out_for_delivery' ||
+    tracking.deliveryStatus === 'picked_up' ||
+    tracking.status === 'out_for_delivery'
+  ) {
+    return 5;
+  }
+  if (tracking.deliveryStatus === 'assigned' && (tracking.status === 'ready' || tracking.status === 'confirmed' || tracking.status === 'preparing')) {
+    return tracking.status === 'ready' ? 4 : tracking.status === 'preparing' ? 2 : 1;
+  }
+  if (tracking.status === 'ready') return 3;
+  if (tracking.status === 'preparing') return 2;
+  if (tracking.status === 'confirmed') return 1;
+  if (tracking.status === 'pending') return 0;
+  return -1;
 }
 
 export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
@@ -136,11 +174,22 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
     );
   }
 
-  const currentIdx = stageIndex(tracking.status);
-  const isCancelled = tracking.status === 'cancelled';
+  const isDelivery = tracking.orderType === 'delivery';
+  const stages = isDelivery ? DELIVERY_STAGES : STANDARD_STAGES;
+  const currentIdx = isDelivery ? deliveryStageIndex(tracking) : standardStageIndex(tracking.status);
+  const isCancelled = tracking.status === 'cancelled' || tracking.deliveryStatus === 'cancelled';
+  const isFailedDelivery = tracking.deliveryStatus === 'failed_delivery';
 
   const statusMessage = isCancelled
     ? 'This order was cancelled by the restaurant.'
+    : isFailedDelivery
+    ? 'Delivery attempt could not be completed. Please contact the restaurant.'
+    : isDelivery && tracking.deliveryStatus === 'out_for_delivery'
+    ? 'Your rider is on the way to your address.'
+    : isDelivery && tracking.deliveryStatus === 'picked_up'
+    ? 'Your order has been picked up by the rider.'
+    : isDelivery && tracking.deliveryStatus === 'assigned' && tracking.status === 'ready'
+    ? `Ready! ${tracking.deliveryStaffName || 'Your rider'} is picking up your order.`
     : tracking.status === 'pending'
     ? 'Your order has been received and is awaiting confirmation.'
     : tracking.status === 'confirmed'
@@ -150,9 +199,13 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
     : tracking.status === 'ready'
     ? tracking.orderType === 'dine_in'
       ? 'Ready to be served at your table.'
+      : isDelivery
+      ? 'Ready and waiting for a rider to be assigned.'
       : 'Ready for pickup at the counter!'
     : tracking.status === 'out_for_delivery'
     ? 'Your order is on the way to you.'
+    : isDelivery
+    ? 'Order delivered. Enjoy your meal!'
     : 'Order completed. Enjoy your meal!';
 
   return (
@@ -160,7 +213,7 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
       {/* Top Status Card */}
       <div
         className={`rounded-3xl p-4 sm:p-5 ${
-          isCancelled
+          isCancelled || isFailedDelivery
             ? 'bg-[#FDECEC]'
             : tracking.status === 'completed'
             ? 'bg-[#ECF8EC]'
@@ -181,20 +234,47 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
             </p>
           </div>
           <span
-            key={tracking.status}
+            key={`${tracking.status}-${tracking.deliveryStatus || ''}`}
             className={`animate-status-pop inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-bold ${getStatusBadgeClass(tracking.status)}`}
           >
-            {tracking.status === 'out_for_delivery' && <Truck className="h-3.5 w-3.5" />}
-            {getStatusLabel(tracking.status)}
+            {(tracking.status === 'out_for_delivery' || tracking.deliveryStatus === 'out_for_delivery') && (
+              <Truck className="h-3.5 w-3.5" />
+            )}
+            {isFailedDelivery ? 'Failed Delivery' : getStatusLabel(tracking.status)}
           </span>
         </div>
 
         <p className="mt-3 text-xs font-semibold text-[#1B1B2F]">{statusMessage}</p>
 
-        {/* 5-Stage Visual Stepper */}
-        {!isCancelled && (
-          <div className="mt-4 pt-2">
-            <div className="relative flex items-start justify-between">
+        {/* ETA & Rider Info */}
+        {!isCancelled && tracking.status !== 'completed' && (tracking.etaMinMinutes || tracking.deliveryStaffName) && (
+          <div className="mt-3 flex flex-wrap gap-2">
+            {tracking.etaMinMinutes && tracking.etaMaxMinutes && (
+              <span className="inline-flex items-center gap-1.5 rounded-xl bg-white/90 px-3 py-1.5 text-[11px] font-bold text-[#1B1B2F]">
+                <Clock className="h-3.5 w-3.5 text-[#7E75E6]" />
+                ETA: {tracking.etaMinMinutes}–{tracking.etaMaxMinutes} min
+              </span>
+            )}
+            {isDelivery && tracking.deliveryStaffName && (
+              <span className="inline-flex items-center gap-1.5 rounded-xl bg-white/90 px-3 py-1.5 text-[11px] font-bold text-[#4E46C6]">
+                <Bike className="h-3.5 w-3.5" />
+                Rider: {tracking.deliveryStaffName}
+              </span>
+            )}
+          </div>
+        )}
+
+        {tracking.delayedReason && (
+          <div className="mt-2.5 flex items-center gap-2 rounded-xl bg-[#FEF7E0] px-3 py-2 text-[11px] font-semibold text-[#9C6500]">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>{tracking.delayedReason}</span>
+          </div>
+        )}
+
+        {/* Dynamic Visual Stepper */}
+        {!isCancelled && !isFailedDelivery && (
+          <div className="mt-4 pt-2 overflow-x-auto no-scrollbar">
+            <div className={`relative flex items-start justify-between ${isDelivery ? 'min-w-[360px]' : ''}`}>
               <div
                 className="absolute left-4 right-4 top-4 h-1 rounded-full bg-white/80"
                 aria-hidden="true"
@@ -202,16 +282,16 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
               <div
                 className="absolute left-4 top-4 h-1 rounded-full bg-[#7E75E6] transition-all duration-500 ease-out"
                 style={{
-                  width: `calc(${Math.max(0, currentIdx) / (STAGES.length - 1)} * (100% - 2rem))`,
+                  width: `calc(${Math.max(0, currentIdx) / (stages.length - 1)} * (100% - 2rem))`,
                 }}
                 aria-hidden="true"
               />
-              {STAGES.map((stage, idx) => {
+              {stages.map((stage, idx) => {
                 const Icon = stage.icon;
                 const done = idx <= currentIdx;
                 const active = idx === currentIdx;
                 return (
-                  <div key={stage.key} className="relative z-10 flex w-14 flex-col items-center text-center sm:w-16">
+                  <div key={stage.key} className={`relative z-10 flex flex-col items-center text-center ${isDelivery ? 'w-12' : 'w-14 sm:w-16'}`}>
                     <div
                       className={`flex h-8 w-8 items-center justify-center rounded-full border-2 transition-all duration-300 ${
                         active
@@ -224,7 +304,7 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
                       <Icon className="h-3.5 w-3.5" />
                     </div>
                     <span
-                      className={`mt-1.5 text-[10px] font-bold leading-tight ${
+                      className={`mt-1.5 text-[9px] sm:text-[10px] font-bold leading-tight ${
                         done ? 'text-[#1B1B2F]' : 'text-[#5F627A]'
                       }`}
                     >
@@ -236,6 +316,20 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
             </div>
           </div>
         )}
+      </div>
+
+      {/* Payment Meta */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#EAE9F4] bg-white px-4 py-3 text-xs">
+        <div>
+          <span className="text-[#5F627A]">Payment: </span>
+          <span className="font-bold text-[#1B1B2F]">{getPaymentMethodLabel(tracking.paymentMethod)}</span>
+          {tracking.paymentReference && (
+            <span className="ml-1.5 font-mono text-[10px] text-[#5F627A]">Ref: {tracking.paymentReference}</span>
+          )}
+        </div>
+        <span className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${getPaymentStatusBadgeClass(tracking.paymentStatus)}`}>
+          {getPaymentStatusLabel(tracking.paymentStatus)}
+        </span>
       </div>
 
       {/* Order Summary Items */}
@@ -288,19 +382,16 @@ export const OrderTrackingPanel: React.FC<OrderTrackingPanelProps> = ({
               {formatCurrency(tracking.taxAmount, tracking.currency)}
             </span>
           </div>
-          <div className="flex items-center justify-between border-t border-[#EAE9F4] pt-2 text-sm font-extrabold text-[#1B1B2F]">
-            <span>
-              Total{' '}
-              <span
-                className={`ml-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                  tracking.paymentStatus === 'paid'
-                    ? 'bg-[#E9F7EC] text-[#1F7A3E]'
-                    : 'bg-[#FEF7E0] text-[#9C6500]'
-                }`}
-              >
-                {tracking.paymentStatus}
+          {isDelivery && (
+            <div className="flex justify-between text-[#5F627A]">
+              <span>Delivery Fee</span>
+              <span className={`font-mono font-bold tabular-nums ${(tracking.deliveryFee || 0) === 0 ? 'text-[#1F7A3E]' : ''}`}>
+                {(tracking.deliveryFee || 0) === 0 ? 'FREE' : formatCurrency(tracking.deliveryFee || 0, tracking.currency)}
               </span>
-            </span>
+            </div>
+          )}
+          <div className="flex items-center justify-between border-t border-[#EAE9F4] pt-2 text-sm font-extrabold text-[#1B1B2F]">
+            <span>Total</span>
             <span className="font-mono tabular-nums">
               {formatCurrency(tracking.total, tracking.currency)}
             </span>
