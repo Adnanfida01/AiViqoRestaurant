@@ -306,29 +306,46 @@ export async function createRestaurantOrder(params: {
     },
   ];
 
+  const safeNum = (v: number) => (Number.isFinite(v) && v >= 0 ? Math.min(v, 100_000_000) : 0);
+  const safeStr = (v: unknown, maxLen: number) => (typeof v === 'string' ? v.slice(0, maxLen) : '');
+
+  const safeHistory: OrderHistoryEvent[] = [
+    {
+      status: initialStatus,
+      at: orderedAt.slice(0, 60),
+      actor: safeStr(params.actorName, 120) || 'Guest',
+      note:
+        params.source === 'qr_menu'
+          ? hasReceipt
+            ? 'Submitted via QR menu with payment receipt (awaiting verification)'
+            : 'Submitted via QR digital menu'
+          : 'Created at POS',
+    },
+  ];
+
   const orderDoc: Record<string, unknown> = {
     id: orderId,
-    orderNumber,
+    orderNumber: orderNumber.slice(0, 40),
     restaurantId: rid,
     source: params.source,
     orderType: params.orderType,
     items: verifiedItems,
-    subtotal: math.subtotal,
-    discountAmount: math.discountAmount,
-    taxRate,
-    taxAmount: math.taxAmount,
-    deliveryFee: math.deliveryFee,
-    total: math.total,
+    subtotal: safeNum(math.subtotal),
+    discountAmount: safeNum(math.discountAmount),
+    taxRate: safeNum(taxRate),
+    taxAmount: safeNum(math.taxAmount),
+    deliveryFee: safeNum(math.deliveryFee),
+    total: safeNum(math.total),
     paymentStatus: initialPaymentStatus,
     ...(hasReceipt ? { paymentReceiptUploaded: true } : {}),
     status: initialStatus,
-    etaMinMinutes: eta.minMinutes,
-    etaMaxMinutes: eta.maxMinutes,
+    etaMinMinutes: safeNum(Math.round(eta.minMinutes)),
+    etaMaxMinutes: safeNum(Math.round(eta.maxMinutes)),
     inventoryDeducted: false,
     loyaltyPointsAwarded: false,
-    loyaltyPointsRedeemed: redeemPts,
-    orderedAt,
-    history,
+    loyaltyPointsRedeemed: safeNum(redeemPts),
+    orderedAt: orderedAt.slice(0, 60),
+    history: safeHistory,
     isDemo: false,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -337,74 +354,92 @@ export async function createRestaurantOrder(params: {
   const trackingToken = params.source === 'qr_menu' ? generateTrackingToken() : undefined;
   if (trackingToken) orderDoc.trackingToken = trackingToken;
   if (initialDeliveryStatus) orderDoc.deliveryStatus = initialDeliveryStatus;
-  if (params.tableId) orderDoc.tableId = params.tableId;
-  if (params.tableCode) orderDoc.tableCode = params.tableCode;
-  if (params.customerId) orderDoc.customerId = params.customerId;
-  if (params.customerName) orderDoc.customerName = params.customerName.slice(0, 120);
-  if (params.customerPhone) orderDoc.customerPhone = params.customerPhone.slice(0, 40);
-  if (params.customerAddress) orderDoc.customerAddress = params.customerAddress.slice(0, 290);
-  if (params.deliveryArea) orderDoc.deliveryArea = params.deliveryArea.slice(0, 120);
-  if (params.deliveryInstructions) orderDoc.deliveryInstructions = params.deliveryInstructions.slice(0, 290);
-  if (params.discountReason) orderDoc.discountReason = params.discountReason.slice(0, 120);
+  if (typeof params.tableId === 'string' && params.tableId) orderDoc.tableId = params.tableId.slice(0, 128);
+  if (typeof params.tableCode === 'string' && params.tableCode) orderDoc.tableCode = params.tableCode.slice(0, 30);
+  if (typeof params.customerId === 'string' && params.customerId) orderDoc.customerId = params.customerId.slice(0, 128);
+  if (typeof params.customerName === 'string' && params.customerName) orderDoc.customerName = params.customerName.slice(0, 120);
+  if (typeof params.customerPhone === 'string' && params.customerPhone) orderDoc.customerPhone = params.customerPhone.slice(0, 40);
+  if (typeof params.customerAddress === 'string' && params.customerAddress) orderDoc.customerAddress = params.customerAddress.slice(0, 290);
+  if (typeof params.deliveryArea === 'string' && params.deliveryArea) orderDoc.deliveryArea = params.deliveryArea.slice(0, 120);
+  if (typeof params.deliveryInstructions === 'string' && params.deliveryInstructions) orderDoc.deliveryInstructions = params.deliveryInstructions.slice(0, 290);
+  if (typeof params.discountReason === 'string' && params.discountReason) orderDoc.discountReason = params.discountReason.slice(0, 120);
   if (params.paymentMethod) orderDoc.paymentMethod = params.paymentMethod;
-  if (params.paymentReference) orderDoc.paymentReference = params.paymentReference.slice(0, 120);
-  if (params.notes) orderDoc.notes = params.notes.slice(0, 390);
-  if (params.actorUid) orderDoc.createdByUid = params.actorUid;
+  if (typeof params.paymentReference === 'string' && params.paymentReference) orderDoc.paymentReference = params.paymentReference.slice(0, 120);
+  if (typeof params.notes === 'string' && params.notes) orderDoc.notes = params.notes.slice(0, 390);
+  if (typeof params.actorUid === 'string' && params.actorUid) orderDoc.createdByUid = params.actorUid.slice(0, 128);
+
+  let failedStep: 'orders' | 'order_tracking' | 'receipts' | 'pos_batch' = 'orders';
+  let orderCreated = false;
+  let trackingDocRef: Record<string, unknown> | null = null;
 
   try {
     if (trackingToken) {
-      // Atomic batch creates internal order, public tracking doc, and optional protected receipt doc
       const trackingDoc: Record<string, unknown> = {
         token: trackingToken,
         restaurantId: rid,
-        restaurantName: params.restaurant.name.slice(0, 120),
-        restaurantSlug: params.restaurant.slug.slice(0, 120),
-        currency: params.restaurant.currency,
+        restaurantName: safeStr(params.restaurant.name, 120) || 'Restaurant',
+        restaurantSlug: safeStr(params.restaurant.slug, 120),
+        currency: safeStr(params.restaurant.currency, 10) || 'PKR',
         orderId,
-        orderNumber,
+        orderNumber: orderNumber.slice(0, 40),
         orderType: params.orderType,
         items: verifiedItems,
-        subtotal: math.subtotal,
-        discountAmount: math.discountAmount,
-        taxRate,
-        taxAmount: math.taxAmount,
-        deliveryFee: math.deliveryFee,
-        total: math.total,
+        subtotal: safeNum(math.subtotal),
+        discountAmount: safeNum(math.discountAmount),
+        taxRate: safeNum(taxRate),
+        taxAmount: safeNum(math.taxAmount),
+        deliveryFee: safeNum(math.deliveryFee),
+        total: safeNum(math.total),
         paymentStatus: initialPaymentStatus,
         ...(hasReceipt ? { paymentReceiptUploaded: true } : {}),
         status: 'pending',
-        etaMinMinutes: eta.minMinutes,
-        etaMaxMinutes: eta.maxMinutes,
-        orderedAt,
-        history,
+        etaMinMinutes: safeNum(Math.round(eta.minMinutes)),
+        etaMaxMinutes: safeNum(Math.round(eta.maxMinutes)),
+        orderedAt: orderedAt.slice(0, 60),
+        history: safeHistory,
         updatedAt: serverTimestamp(),
       };
       if (initialDeliveryStatus) trackingDoc.deliveryStatus = initialDeliveryStatus;
-      if (params.restaurant.phone) trackingDoc.restaurantPhone = params.restaurant.phone.slice(0, 40);
-      if (params.tableCode) trackingDoc.tableCode = params.tableCode.slice(0, 30);
+      if (typeof params.restaurant.phone === 'string' && params.restaurant.phone) {
+        trackingDoc.restaurantPhone = params.restaurant.phone.slice(0, 40);
+      }
+      if (typeof params.tableCode === 'string' && params.tableCode) trackingDoc.tableCode = params.tableCode.slice(0, 30);
       if (params.paymentMethod) trackingDoc.paymentMethod = params.paymentMethod;
-      if (params.paymentReference) trackingDoc.paymentReference = params.paymentReference.slice(0, 120);
-      if (params.notes) trackingDoc.notes = params.notes.slice(0, 390);
+      if (typeof params.paymentReference === 'string' && params.paymentReference) {
+        trackingDoc.paymentReference = params.paymentReference.slice(0, 120);
+      }
+      if (typeof params.notes === 'string' && params.notes) trackingDoc.notes = params.notes.slice(0, 390);
+      trackingDocRef = trackingDoc;
 
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'restaurants', rid, 'orders', orderId), orderDoc);
-      batch.set(doc(db, 'order_tracking', trackingToken), trackingDoc);
+      // Write order first, then tracking doc, then optional receipt.
+      // This avoids batch+getAfter evaluation issues while preserving all security rules
+      // and ensuring the restaurant order is not silently lost if a secondary step fails.
+      failedStep = 'orders';
+      await setDoc(doc(db, 'restaurants', rid, 'orders', orderId), orderDoc);
+      orderCreated = true;
+
+      failedStep = 'order_tracking';
+      await setDoc(doc(db, 'order_tracking', trackingToken), trackingDoc);
+
       if (hasReceipt && params.paymentReceipt && params.paymentMethod) {
+        failedStep = 'receipts';
         const receiptDoc: Record<string, unknown> = {
           id: 'latest',
           restaurantId: rid,
           orderId,
           paymentMethod: params.paymentMethod,
-          ...(params.paymentReference ? { reference: params.paymentReference.slice(0, 120) } : {}),
+          ...(typeof params.paymentReference === 'string' && params.paymentReference
+            ? { reference: params.paymentReference.slice(0, 120) }
+            : {}),
           mimeType: params.paymentReceipt.mimeType,
           dataUrl: params.paymentReceipt.dataUrl,
-          uploadedAt: orderedAt,
+          uploadedAt: orderedAt.slice(0, 60),
           createdAt: serverTimestamp(),
         };
-        batch.set(doc(db, 'restaurants', rid, 'orders', orderId, 'receipts', 'latest'), receiptDoc);
+        await setDoc(doc(db, 'restaurants', rid, 'orders', orderId, 'receipts', 'latest'), receiptDoc);
       }
-      await batch.commit();
     } else if (hasReceipt && params.paymentReceipt && params.paymentMethod) {
+      failedStep = 'pos_batch';
       const batch = writeBatch(db);
       batch.set(doc(db, 'restaurants', rid, 'orders', orderId), orderDoc);
       batch.set(doc(db, 'restaurants', rid, 'orders', orderId, 'receipts', 'latest'), {
@@ -412,15 +447,20 @@ export async function createRestaurantOrder(params: {
         restaurantId: rid,
         orderId,
         paymentMethod: params.paymentMethod,
-        ...(params.paymentReference ? { reference: params.paymentReference.slice(0, 120) } : {}),
+        ...(typeof params.paymentReference === 'string' && params.paymentReference
+          ? { reference: params.paymentReference.slice(0, 120) }
+          : {}),
         mimeType: params.paymentReceipt.mimeType,
         dataUrl: params.paymentReceipt.dataUrl,
-        uploadedAt: orderedAt,
+        uploadedAt: orderedAt.slice(0, 60),
         createdAt: serverTimestamp(),
       });
       await batch.commit();
+      orderCreated = true;
     } else {
+      failedStep = 'orders';
       await setDoc(doc(db, 'restaurants', rid, 'orders', orderId), orderDoc);
+      orderCreated = true;
     }
 
     // If POS paid order, atomically deduct inventory and update customer loyalty
@@ -443,7 +483,131 @@ export async function createRestaurantOrder(params: {
 
     return orderDoc as unknown as Order;
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `restaurants/${rid}/orders/${orderId}`);
+    const failedChecks: string[] = [];
+    const idRe = /^[a-zA-Z0-9_-]{1,128}$/;
+    const tokRe = /^[a-f0-9]{32,96}$/;
+    const checkOptStr = (obj: Record<string, unknown>, key: string, maxLen: number) => {
+      if (key in obj) {
+        const v = obj[key];
+        if (typeof v !== 'string') failedChecks.push(`${key}:notString(${typeof v})`);
+        else if (v.length > maxLen) failedChecks.push(`${key}:len${v.length}>${maxLen}`);
+      }
+    };
+    const checkNumNonNeg = (obj: Record<string, unknown>, key: string) => {
+      if (key in obj) {
+        const v = obj[key];
+        if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 100_000_000) {
+          failedChecks.push(`${key}:num(${String(v)})`);
+        }
+      }
+    };
+    if (!idRe.test(rid)) failedChecks.push(`restaurantId:${rid.slice(0, 40)}`);
+    if (!idRe.test(orderId)) failedChecks.push('orderId');
+    if (trackingToken && !tokRe.test(trackingToken)) failedChecks.push('trackingToken');
+    if (!verifiedItems.length || verifiedItems.length > 40) failedChecks.push(`itemsCount:${verifiedItems.length}`);
+    if (!['cash', 'card', 'online', 'easypaisa', 'jazzcash', 'bank', 'qr'].includes(String(orderDoc.paymentMethod ?? 'cash'))) {
+      failedChecks.push(`paymentMethod:${String(orderDoc.paymentMethod)}`);
+    }
+    if (!['unpaid', 'pending_payment', 'payment_submitted', 'awaiting_verification'].includes(String(orderDoc.paymentStatus))) {
+      failedChecks.push(`paymentStatus:${String(orderDoc.paymentStatus)}`);
+    }
+    if (!['dine_in', 'takeaway', 'delivery'].includes(String(orderDoc.orderType))) {
+      failedChecks.push(`orderType:${String(orderDoc.orderType)}`);
+    }
+    checkOptStr(orderDoc, 'orderNumber', 40);
+    checkOptStr(orderDoc, 'tableId', 128);
+    checkOptStr(orderDoc, 'tableCode', 30);
+    checkOptStr(orderDoc, 'customerId', 128);
+    checkOptStr(orderDoc, 'customerName', 120);
+    checkOptStr(orderDoc, 'customerPhone', 40);
+    checkOptStr(orderDoc, 'customerAddress', 300);
+    checkOptStr(orderDoc, 'deliveryArea', 120);
+    checkOptStr(orderDoc, 'deliveryInstructions', 300);
+    checkOptStr(orderDoc, 'paymentReference', 120);
+    checkOptStr(orderDoc, 'notes', 400);
+    checkOptStr(orderDoc, 'orderedAt', 60);
+    checkNumNonNeg(orderDoc, 'subtotal');
+    checkNumNonNeg(orderDoc, 'discountAmount');
+    checkNumNonNeg(orderDoc, 'taxRate');
+    checkNumNonNeg(orderDoc, 'taxAmount');
+    checkNumNonNeg(orderDoc, 'deliveryFee');
+    checkNumNonNeg(orderDoc, 'total');
+    checkNumNonNeg(orderDoc, 'etaMinMinutes');
+    checkNumNonNeg(orderDoc, 'etaMaxMinutes');
+    checkNumNonNeg(orderDoc, 'loyaltyPointsRedeemed');
+    if (trackingDocRef) {
+      checkOptStr(trackingDocRef, 'restaurantName', 120);
+      checkOptStr(trackingDocRef, 'restaurantSlug', 120);
+      checkOptStr(trackingDocRef, 'restaurantPhone', 40);
+      checkOptStr(trackingDocRef, 'currency', 10);
+    }
+    if (hasReceipt && params.paymentReceipt) {
+      const url = params.paymentReceipt.dataUrl || '';
+      const prefixOk =
+        url.startsWith('data:image/jpeg;base64,') ||
+        url.startsWith('data:image/png;base64,') ||
+        url.startsWith('data:image/webp;base64,');
+      if (!prefixOk) failedChecks.push('receiptPrefix');
+      if (url.length < 22 || url.length > 350000) failedChecks.push(`receiptLen:${url.length}`);
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(params.paymentReceipt.mimeType)) {
+        failedChecks.push(`receiptMime:${params.paymentReceipt.mimeType}`);
+      }
+      if (!['easypaisa', 'jazzcash', 'bank', 'qr', 'online'].includes(String(params.paymentMethod))) {
+        failedChecks.push(`receiptMethod:${String(params.paymentMethod)}`);
+      }
+    }
+    let restExists: boolean | string = 'unknown';
+    let restOnline: unknown = 'unknown';
+    let restStatus: unknown = 'unknown';
+    let menuOnline: unknown = 'unknown';
+    try {
+      const rSnap = await getDoc(doc(db, 'restaurants', rid));
+      restExists = rSnap.exists();
+      if (rSnap.exists()) {
+        const rd = rSnap.data() as Partial<Restaurant>;
+        restOnline = rd.onlineOrderingEnabled;
+        restStatus = rd.status;
+      }
+    } catch {
+      restExists = 'unreadable';
+    }
+    try {
+      const mSnap = await getDoc(doc(db, 'public_menus', params.restaurant.slug));
+      if (mSnap.exists()) {
+        menuOnline = (mSnap.data() as Partial<PublicMenu>).onlineOrderingEnabled;
+      }
+    } catch {
+      menuOnline = 'unreadable';
+    }
+    const diag = {
+      step: failedStep,
+      orderCreated,
+      rid,
+      orderType: params.orderType,
+      source: params.source,
+      paymentMethod: params.paymentMethod || 'none',
+      paymentStatus: initialPaymentStatus,
+      hasReceipt,
+      receiptLen: params.paymentReceipt?.dataUrl?.length || 0,
+      items: verifiedItems.length,
+      total: orderDoc.total,
+      onlineFlagOnMenu: params.restaurant.onlineOrderingEnabled,
+      restExists,
+      restOnline,
+      restStatus,
+      menuOnline,
+      failedChecks,
+    };
+    console.error('Order submit diagnostic:', JSON.stringify(diag));
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    const enriched = new Error(`${baseMsg} | DIAG=${JSON.stringify(diag)}`);
+    const failPath =
+      failedStep === 'order_tracking' && trackingToken
+        ? `order_tracking/${trackingToken}`
+        : failedStep === 'receipts'
+          ? `restaurants/${rid}/orders/${orderId}/receipts/latest`
+          : `restaurants/${rid}/orders/${orderId}`;
+    handleFirestoreError(enriched, OperationType.CREATE, failPath);
   }
 }
 

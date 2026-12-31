@@ -351,7 +351,7 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
     e.preventDefault();
     if (!menu) return;
     setErrorMsg('');
-    if (!menu.onlineOrderingEnabled) {
+    if (menu.onlineOrderingEnabled === false) {
       setErrorMsg('Online ordering is currently paused by the restaurant.');
       return;
     }
@@ -383,6 +383,7 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
         ownerUid: 'public',
         phone: menu.phone,
         address: menu.address,
+        onlineOrderingEnabled: menu.onlineOrderingEnabled,
         paymentSettings: menu.paymentSettings,
         deliverySettings: menu.deliverySettings,
       };
@@ -437,8 +438,89 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
       setPaymentReceipt(null);
       setCartOpen(false);
     } catch (err) {
-      console.error(err);
-      setErrorMsg('Could not submit your order right now. Please try again.');
+      console.error('QR order submit failed:', err);
+      let rawMsg = err instanceof Error ? err.message : String(err);
+      try {
+        const parsed = JSON.parse(rawMsg) as { error?: string };
+        if (parsed?.error) rawMsg = parsed.error;
+      } catch {
+        // non-JSON error message
+      }
+      let diagNote = '';
+      let diagRestOnline: unknown = 'unknown';
+      let diagStep = '';
+      let diagOrderCreated = false;
+      const diagIdx = rawMsg.indexOf(' | DIAG=');
+      if (diagIdx !== -1) {
+        try {
+          const diag = JSON.parse(rawMsg.slice(diagIdx + 8)) as {
+            step?: string;
+            orderCreated?: boolean;
+            rid?: string;
+            paymentMethod?: string;
+            paymentStatus?: string;
+            hasReceipt?: boolean;
+            receiptLen?: number;
+            items?: number;
+            restExists?: boolean | string;
+            restOnline?: unknown;
+            menuOnline?: unknown;
+            failedChecks?: string[];
+          };
+          diagRestOnline = diag.restOnline;
+          diagStep = diag.step || '';
+          diagOrderCreated = Boolean(diag.orderCreated);
+          if (diag.restOnline === false) {
+            setErrorMsg(
+              'Online orders are currently PAUSED in your restaurant settings (even if the menu preview was cached). Open QR Manager and click "Orders Paused" to switch it to "Orders Running".'
+            );
+            return;
+          }
+          const parts = [
+            ...(diag.step ? [`step=${diag.step}`] : []),
+            ...(diag.orderCreated ? ['orderSaved=yes'] : []),
+            `store=${diag.rid}`,
+            `restOnline=${String(diag.restOnline)}`,
+            `menuOnline=${String(diag.menuOnline)}`,
+            `restExists=${String(diag.restExists)}`,
+            `method=${diag.paymentMethod}`,
+            `status=${diag.paymentStatus}`,
+            `receipt=${diag.hasReceipt ? `yes(${diag.receiptLen})` : 'no'}`,
+            `items=${diag.items}`,
+            ...(diag.failedChecks?.length ? [`checks=${diag.failedChecks.join(',')}`] : []),
+          ];
+          diagNote = ` (${parts.join(' · ')})`;
+        } catch {
+          // ignore malformed diag
+        }
+        rawMsg = rawMsg.slice(0, diagIdx);
+      }
+      const lower = rawMsg.toLowerCase();
+      if (lower.includes('permission') || lower.includes('insufficient')) {
+        if (diagOrderCreated && diagStep === 'order_tracking') {
+          setErrorMsg(
+            `Your order was received by the restaurant, but the live tracking link could not be created due to Firestore permissions.${diagNote}`
+          );
+        } else if (diagOrderCreated && diagStep === 'receipts') {
+          setErrorMsg(
+            `Your order was received by the restaurant, but the payment screenshot could not be saved. Please send your receipt to the restaurant directly.${diagNote}`
+          );
+        } else if (diagRestOnline === true) {
+          setErrorMsg(`Order rejected by Firestore permissions.${diagNote}`);
+        } else {
+          setErrorMsg(
+            `Order rejected by Firestore permissions. Make sure online orders are set to "Orders Running" in QR Manager and try again.${diagNote}`
+          );
+        }
+      } else if (lower.includes('quota') || lower.includes('resource-exhausted')) {
+        setErrorMsg('The restaurant system is temporarily busy. Please try again shortly or call to place your order.');
+      } else if (lower.includes('maximum') || lower.includes('too large') || lower.includes('invalid-argument') || lower.includes('size')) {
+        setErrorMsg(`Your order details or payment screenshot are too large. Try removing the screenshot and placing the order again.${diagNote}`);
+      } else if (lower.includes('offline') || lower.includes('unavailable') || lower.includes('network')) {
+        setErrorMsg('Network connection issue. Please check your internet and try again.');
+      } else {
+        setErrorMsg(`Could not submit your order: ${rawMsg.slice(0, 160)}${diagNote}`);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -1302,15 +1384,15 @@ export const PublicMenuPage: React.FC<PublicMenuPageProps> = ({
 
           <button
             type="submit"
-            disabled={submitting || cart.length === 0 || !menu.onlineOrderingEnabled || belowMinOrder}
+            disabled={submitting || cart.length === 0 || menu.onlineOrderingEnabled === false || belowMinOrder}
             className="btn-press inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-[#7E75E6] text-sm font-bold text-white shadow-soft hover:bg-[#655BD6] disabled:opacity-50"
           >
             {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
             {submitting
               ? 'Submitting Order...'
-              : menu.onlineOrderingEnabled
+              : menu.onlineOrderingEnabled !== false
               ? `Place Order · ${formatCurrency(totals.total, menu.currency)}`
-              : 'Online Ordering Paused'}
+              : 'Online Orders Paused'}
           </button>
         </form>
       </Modal>

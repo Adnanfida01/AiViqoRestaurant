@@ -57,6 +57,34 @@ service cloud.firestore {
     function isKitchenOrManager(restaurantId) {
       return hasRole(restaurantId, ['owner', 'manager', 'kitchen']);
     }
+    function restaurantAllowsOnlineOrders(restaurantId) {
+      let d = get(/databases/$(database)/documents/restaurants/$(restaurantId)).data;
+      return !('onlineOrderingEnabled' in d) || d.onlineOrderingEnabled != false;
+    }
+    function isOnlineOrderingEnabled(restaurantId) {
+      return exists(/databases/$(database)/documents/restaurants/$(restaurantId))
+        && restaurantAllowsOnlineOrders(restaurantId);
+    }
+    function qrOrderDataMatchesTracking(rid, oid, token, orderNum, total) {
+      let orderData = getAfter(/databases/$(database)/documents/restaurants/$(rid)/orders/$(oid)).data;
+      return orderData.trackingToken == token
+        && orderData.source == 'qr_menu'
+        && orderData.orderNumber == orderNum
+        && orderData.total == total;
+    }
+    function qrOrderMatchesTracking(rid, oid, token, orderNum, total) {
+      return existsAfter(/databases/$(database)/documents/restaurants/$(rid)/orders/$(oid))
+        && qrOrderDataMatchesTracking(rid, oid, token, orderNum, total);
+    }
+    function qrOrderDataExpectsReceipt(rid, oid) {
+      let orderData = getAfter(/databases/$(database)/documents/restaurants/$(rid)/orders/$(oid)).data;
+      return orderData.source == 'qr_menu'
+        && orderData.paymentReceiptUploaded == true;
+    }
+    function qrOrderExpectsReceipt(rid, oid) {
+      return existsAfter(/databases/$(database)/documents/restaurants/$(rid)/orders/$(oid))
+        && qrOrderDataExpectsReceipt(rid, oid);
+    }
     function strOk(val, maxLen) {
       return val is string && val.size() <= maxLen;
     }
@@ -82,15 +110,26 @@ service cloud.firestore {
         && d.status in ['active', 'inactive'];
     }
 
+    function isDataImageUrl(val, maxLen) {
+      return val is string
+        && val.size() >= 22
+        && val.size() <= maxLen
+        && (
+          (val.size() >= 23 && val[0:23] == 'data:image/jpeg;base64,') ||
+          val[0:22] == 'data:image/png;base64,' ||
+          (val.size() >= 23 && val[0:23] == 'data:image/webp;base64,')
+        );
+    }
+
     function optImgUrlOk(data, key, maxLen) {
       return !(key in data) || (
         data[key] is string &&
         data[key].size() <= maxLen &&
         (
           data[key].size() == 0 ||
-          data[key].matches('^https://.*') ||
-          data[key].matches('^http://.*') ||
-          data[key].matches('^data:image/(jpeg|png|webp);base64,.*')
+          (data[key].size() >= 8 && data[key][0:8] == 'https://') ||
+          (data[key].size() >= 7 && data[key][0:7] == 'http://') ||
+          isDataImageUrl(data[key], maxLen)
         )
       );
     }
@@ -333,8 +372,7 @@ service cloud.firestore {
         && d.paymentMethod in ['easypaisa', 'jazzcash', 'bank', 'qr', 'online']
         && optStrOk(d, 'reference', 120)
         && d.mimeType in ['image/jpeg', 'image/png', 'image/webp']
-        && d.dataUrl is string && d.dataUrl.size() >= 20 && d.dataUrl.size() <= 350000
-        && d.dataUrl.matches('^data:image/(jpeg|png|webp);base64,.*')
+        && isDataImageUrl(d.dataUrl, 350000)
         && strOk(d.uploadedAt, 60);
     }
 
@@ -606,11 +644,8 @@ service cloud.firestore {
         && incoming().status == 'pending'
         && incoming().paymentStatus in ['unpaid', 'pending_payment', 'payment_submitted', 'awaiting_verification']
         && incoming().updatedAt == request.time
-        && get(/databases/$(database)/documents/restaurants/$(incoming().restaurantId)).data.onlineOrderingEnabled == true
-        && getAfter(/databases/$(database)/documents/restaurants/$(incoming().restaurantId)/orders/$(incoming().orderId)).data.trackingToken == token
-        && getAfter(/databases/$(database)/documents/restaurants/$(incoming().restaurantId)/orders/$(incoming().orderId)).data.source == 'qr_menu'
-        && getAfter(/databases/$(database)/documents/restaurants/$(incoming().restaurantId)/orders/$(incoming().orderId)).data.orderNumber == incoming().orderNumber
-        && getAfter(/databases/$(database)/documents/restaurants/$(incoming().restaurantId)/orders/$(incoming().orderId)).data.total == incoming().total;
+        && isOnlineOrderingEnabled(incoming().restaurantId)
+        && qrOrderMatchesTracking(incoming().restaurantId, incoming().orderId, token, incoming().orderNumber, incoming().total);
       allow update: if isValidTrackingToken(token)
         && isValidOrderTracking(incoming())
         && (
@@ -829,12 +864,12 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && (
-            (hasRole(restaurantId, ['owner', 'manager', 'cashier', 'waiter']) && incoming().source == 'pos') ||
+            (incoming().source == 'pos' && hasRole(restaurantId, ['owner', 'manager', 'cashier', 'waiter'])) ||
             (
               incoming().source == 'qr_menu' &&
               incoming().status == 'pending' &&
               incoming().paymentStatus in ['unpaid', 'pending_payment', 'payment_submitted', 'awaiting_verification'] &&
-              get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.onlineOrderingEnabled == true
+              isOnlineOrderingEnabled(restaurantId)
             )
           );
         allow update: if isValidId(orderId) && isValidOrder(incoming())
@@ -897,10 +932,10 @@ service cloud.firestore {
             && incoming().orderId == orderId
             && incoming().createdAt == request.time
             && (
-              hasRole(restaurantId, ['owner', 'manager', 'cashier', 'waiter']) ||
+              (isSignedIn() && hasRole(restaurantId, ['owner', 'manager', 'cashier', 'waiter'])) ||
               (
-                getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/orders/$(orderId)).data.source == 'qr_menu' &&
-                getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/orders/$(orderId)).data.paymentReceiptUploaded == true
+                isOnlineOrderingEnabled(restaurantId) &&
+                qrOrderExpectsReceipt(restaurantId, orderId)
               )
             );
           allow update: if false;

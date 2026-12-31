@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { QRCodeSVG } from 'qrcode.react';
-import { Copy, ExternalLink, Plus, RefreshCw } from 'lucide-react';
+import { Copy, ExternalLink, Loader2, Pause, Play, Plus, RefreshCw } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { buildPublicMenuUrl } from '../../lib/appUrl';
 import { db } from '../../lib/firebase';
@@ -14,29 +14,45 @@ interface QrManagerViewProps {
 }
 
 export const QrManagerView: React.FC<QrManagerViewProps> = ({ onOpenPublicMenu }) => {
-  const { activeRestaurant, tables, toast } = useApp();
+  const { activeRestaurant, activeRole, tables, refreshRestaurants, toast } = useApp();
   const [tableModal, setTableModal] = useState(false);
   const [code, setCode] = useState('');
   const [label, setLabel] = useState('');
   const [capacity, setCapacity] = useState(4);
   const [zone, setZone] = useState('Main Hall');
   const [syncing, setSyncing] = useState(false);
+  const [togglingOrdering, setTogglingOrdering] = useState(false);
 
   if (!activeRestaurant) return null;
 
+  const isOrderingRunning = activeRestaurant.onlineOrderingEnabled !== false;
+  const canToggleOrdering = activeRole === 'owner' || activeRole === 'super_admin';
   const menuUrl = (tSlug?: string) => buildPublicMenuUrl(activeRestaurant.slug, tSlug);
 
   const toggleOnlineOrdering = async () => {
-    const next = !(activeRestaurant.onlineOrderingEnabled ?? true);
+    if (!canToggleOrdering) {
+      toast('Only the restaurant owner can pause or resume online orders.', 'error');
+      return;
+    }
+    if (togglingOrdering) return;
+    const next = !isOrderingRunning;
+    setTogglingOrdering(true);
     try {
       await updateDoc(doc(db, 'restaurants', activeRestaurant.id), {
         onlineOrderingEnabled: next,
         updatedAt: serverTimestamp(),
       });
       await syncPublicMenu(activeRestaurant.id);
-      toast(`Public QR ordering ${next ? 'enabled' : 'paused'}.`, 'success');
-    } catch {
-      toast('Could not update online ordering status.', 'error');
+      await refreshRestaurants();
+      toast(
+        next ? 'Online orders are now running.' : 'Online orders are now paused.',
+        'success'
+      );
+    } catch (err) {
+      console.error('Toggle online ordering failed:', err);
+      toast('Could not update online ordering status. Please check your permissions and try again.', 'error');
+    } finally {
+      setTogglingOrdering(false);
     }
   };
 
@@ -117,10 +133,12 @@ export const QrManagerView: React.FC<QrManagerViewProps> = ({ onOpenPublicMenu }
             Public Menu URL: <span className="font-mono text-sm text-[#4E46C6]">/menu/{activeRestaurant.slug}</span>
           </p>
           <p className="mt-0.5 text-xs text-[#5D6078]">
-            Admin routes are never exposed through the public menu view.
+            {isOrderingRunning
+              ? 'Online orders are currently running — customers can place orders from your menu.'
+              : 'Online orders are currently paused — customers cannot place new orders.'}
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={() => {
@@ -135,13 +153,35 @@ export const QrManagerView: React.FC<QrManagerViewProps> = ({ onOpenPublicMenu }
           <button
             type="button"
             onClick={toggleOnlineOrdering}
-            className={`min-h-[40px] rounded-2xl px-4 text-xs font-bold transition-colors ${
-              activeRestaurant.onlineOrderingEnabled !== false
-                ? 'bg-[#1F7A3E] text-white'
-                : 'bg-[#B42318] text-white'
+            disabled={togglingOrdering || !canToggleOrdering}
+            title={
+              !canToggleOrdering
+                ? 'Only the restaurant owner can change online ordering status'
+                : isOrderingRunning
+                ? 'Online orders are running — click to pause'
+                : 'Online orders are paused — click to start running'
+            }
+            aria-label={isOrderingRunning ? 'Online orders running. Click to pause.' : 'Online orders paused. Click to resume.'}
+            className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-2xl px-4 text-xs font-bold text-white transition-colors disabled:opacity-60 ${
+              isOrderingRunning
+                ? 'bg-[#1F7A3E] hover:bg-[#166534]'
+                : 'bg-[#B42318] hover:bg-[#912018]'
             }`}
           >
-            {activeRestaurant.onlineOrderingEnabled !== false ? 'Online Ordering ON' : 'Ordering Paused'}
+            {togglingOrdering ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : isOrderingRunning ? (
+              <Play className="h-3.5 w-3.5" />
+            ) : (
+              <Pause className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {togglingOrdering
+                ? 'Updating...'
+                : isOrderingRunning
+                ? 'Orders Running'
+                : 'Orders Paused'}
+            </span>
           </button>
         </div>
       </div>
